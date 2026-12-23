@@ -1,0 +1,98 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { userInfo } from "node:os";
+import { buildFixture } from "../lib/selftest-fixtures.mjs";
+import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
+import { buildPlan, verifyPlanChecksum } from "../lib/plan.mjs";
+import { scanSessions } from "../lib/scan.mjs";
+import { parseCliMappings } from "../lib/mapping.mjs";
+import { REPO_ROOT, runCli } from "./helpers.mjs";
+
+test("negative control: tampering a non-header byte is detected by snapshot and hashes", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-neg-"));
+  try {
+    const fixture = buildFixture(root);
+    const before = snapshotTree(root);
+    // mutate one byte in the non-header tail of the parent session
+    const bytes = Buffer.from(readFileSync(fixture.files.parentPath));
+    const idx = bytes.indexOf("old path");
+    assert.ok(idx > 0);
+    bytes[idx] = "O".charCodeAt(0);
+    writeFileSync(fixture.files.parentPath, bytes);
+    const diffs = diffSnapshots(before, snapshotTree(root));
+    assert.ok(diffs.some((d) => d === `content-changed:${fixture.files.parentPath.slice(root.length + 1)}`));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("negative control: tampering plan item fields fails planChecksum verification", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-neg-plan-"));
+  try {
+    const fixture = buildFixture(root);
+    const mappings = parseCliMappings([{ from: fixture.oldApp, to: fixture.newApp, mode: "exact" }]);
+    const inv = scanSessions({ sessionsDir: fixture.sessionsDir });
+    const plan = buildPlan({
+      inventory: inv,
+      mappings,
+      options: {
+        agentDir: fixture.agentDir,
+        procDir: join(root, "no-proc"),
+        hubDir: join(root, "no-hub"),
+        piWebDir: join(root, "no-web"),
+        panSyncDir: join(root, "no-pan"),
+      },
+    });
+    assert.equal(verifyPlanChecksum(plan), true);
+    const tampered = JSON.parse(JSON.stringify(plan));
+    tampered.items[0].hashes.plannedTargetSha256 = "f".repeat(64);
+    // plannedTargetSha256 is excluded from checksum by design; tamper a canonical field instead
+    assert.equal(verifyPlanChecksum(tampered), true);
+    const tampered2 = JSON.parse(JSON.stringify(plan));
+    tampered2.items[0].hashes.sourceSha256 = "e".repeat(64);
+    assert.equal(verifyPlanChecksum(tampered2), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("negative control: check-hardcode fails on injected username/home/IP and passes on repo", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-neg-hardcode-"));
+  try {
+    const bad = join(root, "bad.txt");
+    let username = "someuser";
+    try {
+      username = userInfo().username || username;
+    } catch {
+      // keep fallback
+    }
+    const fakeIp = ["10", "1", "2", "3"].join(".");
+    writeFileSync(bad, `home=/home/${username}\nip=${fakeIp}\n`);
+    const r = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "check-hardcode.mjs"), bad], {
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 1, `expected bad file to fail check-hardcode: ${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /local-username-or-home|absolute-home-path/);
+    assert.match(r.stdout, /ipv4-literal/);
+
+    const clean = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "check-hardcode.mjs")], {
+      encoding: "utf8",
+      cwd: REPO_ROOT,
+    });
+    assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+    assert.match(clean.stdout, /check-hardcode: clean/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("negative control: selftest --inject-bad exits non-zero with a FAIL line", () => {
+  const r = runCli(["selftest", "--inject-bad"]);
+  assert.notEqual(r.status, 0, "injected bad value must turn selftest red");
+  assert.match(r.stdout, /^FAIL /m);
+  assert.match(r.stderr, /selftest: FAILED/);
+});

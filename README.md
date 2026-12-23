@@ -1,0 +1,136 @@
+# pi-session-rehome
+
+Offline CLI that migrates **pi session ownership** after a directory rename or move: it reads an
+`old cwd -> new cwd` mapping and rewrites only the session JSONL header metadata fields
+(`cwd` / `parentSession`), relocates the session bucket and its paired companion directory.
+It is **not** a pi plugin: it never starts pi, never loads extensions, never touches the network,
+and never writes `~/.pi/agent` except the migration targets in a future `apply` phase.
+
+Current release: **MVP-0 (read-only)**. Only `scan` and `plan` (plus the hidden dev/CI `selftest`)
+perform work. `apply`, `verify`, `rollback` are honest placeholders that exit `2` and write nothing.
+
+## Quick start (read-only, MVP-0)
+
+```bash
+# inventory only (no writes anywhere)
+node bin/pi-session-rehome.mjs scan --json --sessions-dir /path/to/agent/sessions
+
+# report mismatched buckets grouped by claimed cwd (never auto-claims)
+node bin/pi-session-rehome.mjs scan --sessions-dir /path/to/agent/sessions --by-claimed-cwd
+
+# doctor alias: paths/disk/lock/journal/liveness panel (read-only)
+node bin/pi-session-rehome.mjs scan --doctor --json --agent-dir /path/to/agent
+
+# plan a mapping (read-only; prints JSON summary + planChecksum)
+node bin/pi-session-rehome.mjs plan --json \
+  --agent-dir /path/to/agent \
+  --from /old/app --to /new/app
+node bin/pi-session-rehome.mjs plan --print-checksum-input \
+  --agent-dir /path/to/agent --from-root /old/root --to-root /new/root
+
+# mapping file (JSON or TSV)
+node bin/pi-session-rehome.mjs plan --json --agent-dir /path/to/agent --map mappings.json
+```
+
+First-screen help lists exactly five commands: `scan`, `plan`, `apply`, `verify`, `rollback`.
+`scan --doctor` is the doctor alias; `selftest` is dev/CI-only and appears only in `--help --all`.
+
+## Read-only honesty boundary
+
+- `scan`, `plan`, `scan --doctor` and `selftest` **never create, modify or delete any file**, and
+  `selftest` works exclusively in `mkdtemp` temp directories (it never reads real `~/.pi/agent`).
+- `plan` reads pointer files for its liveness panel (`session-integrity/owners|claims`,
+  `mailbox/presence`, `state/auto`, pi-hub `boot-sessions.json`, `~/.pi-web/sessiond-owner.json`,
+  pan-sync lock, `/proc/<pid>/{cwd,cmdline}`) but **only reads**. `plan` does **not** exit `5`
+  because of live signals (it reports them); pass `--fail-on-live` to opt in to exit `5`.
+- Liveness has declared blind spots: `--no-extensions` sessions (no presence/owner/claim
+  pointers), non-local/NFS clients, new pi processes started between plan and apply, and missing
+  `/proc` on macOS/other platforms (reported as `process-scan-unavailable`).
+- `plan` does not replace apply-time drift checks (item `sourceSize`/`sourceMtimeMs`/hashes are the
+  drift basis for MVP-1).
+
+## What plan does (MVP-0 semantics)
+
+- Bucket encoding copies pi's `getDefaultSessionDirPath` formula exactly:
+  `--` + lexically resolved cwd with a single leading separator removed and `/`, `\`, `:` mapped
+  to `-` + `--`. No new encoding is invented; collisions (`/a/b-c` vs `/a-b/c`) are detectable.
+- Two normalization families stay separate: lexical `resolvePath` for cwd/buckets/mappings, and
+  realpath (`canonPath`) for `parentSession` tree keys.
+- Header discovery mirrors pi: skip blank/malformed lines, take the first parseable entry; a valid
+  header is `type === "session"` with string `id`; scan limit is 1 MiB (`header-scan-limit`).
+- Header rewriting (D1) is a JSON token-level scanner: only top-level `cwd`/`parentSession` value
+  byte ranges are located. Duplicate keys or escaped key spellings (`\u0063wd`) are reported as
+  `header-key-ambiguous` and skipped; missing `cwd` is `missing-header-cwd`. Nested same-name keys,
+  strings containing `"cwd"`, 20-digit integers and `\u` escapes are preserved byte-for-byte.
+- `parentSession` is looked up in `moveMap` by canonical source path (R1). Four states are
+  reported: `parent-moved`, `parent-stays`, `parent-dangling`, `parent-outside-root`; a child that
+  stays while its parent moves is listed in `parentRefs.childrenLosingParent` and is **not**
+  rewritten by default.
+- Nested sessions inside a paired companion dir have their `cwd` mapped by **their own cwd** (R3),
+  not copied from the parent. Non-session `.jsonl` (`*_transcript.jsonl`) is counted as
+  `transcriptsUntouched` and never parsed or rewritten.
+- Orphan companion dirs (no paired top-level `.jsonl`) are **reported only** (`orphan-companion-dir`),
+  never moved. Bucket-level `subagent-artifacts` is only counted when the whole bucket migrates;
+  partial buckets report `artifact-partial`.
+- `plan` includes `schema: "pi-session-rehome.plan/v2"`, items with
+  `sourceSize/sourceMtimeMs/hashes/moveMapSource`, `liveness{checked,coverage,blindSpots,live}`,
+  `parentRefs`, `mismatchGroups`, `conflicts`, and `planChecksum`.
+- `planChecksum` canonical input is fixed: `{schema, agentDir, sessionsDir, mappings, items}` with
+  `{sessionId, sourcePath, targetPath, status, sourceSize, sourceMtimeMs, hashes:{sourceSha256,
+  nonHeaderSha256}}`; keys sorted lexically, items sorted by `sourcePath`; `generatedAt`, `warnings`,
+  `summary`, `liveness`, `conflicts` are excluded.
+- Exit codes: `0` success; `2` usage/mapping errors; `3` mapping conflicts
+  (`overlapping-mappings`, `mapping-chain-ambiguous`); `5` only with `--fail-on-live` (or in MVP-1
+  apply). Per-item header conflicts are reported and skipped, not exit 3.
+
+## Honest deviation from upstream semantics (R9)
+
+Upstream pi documents: *"Each session records the working directory it was created in and never
+changes it"* (`docs/sessions.md:16`), and PR #11975 states *"The session file is never rewritten"*.
+This tool **deliberately deviates** from that explicit rule: it rewrites the session header
+`cwd`/`parentSession` and moves bucket files. Reason: the official UI path (Continue / Fork /
+Cancel) is not practical for batch migration of many sessions after a directory rename. The
+deviation is bounded: only header metadata fields change, all non-header bytes are preserved
+verbatim, and the design includes header-level rollback. This tool is not an officially endorsed
+pi feature. It is also orthogonal to project-level `sessionDir`: files in a custom session dir are
+skipped and only reported in MVP-0.
+
+## Rollback window warning (R13)
+
+> `rollback-window: 目标文件被 pi 打开后只能 append 或拒绝；需要长期回滚请用 --keep-source 或 --backup copy`
+
+Default future `apply` behavior is `--mode move` + `--backup header`. Rollback is only clean while
+the target file has not been opened by pi. Opening a session in pi may append a trailing newline,
+append a `thinking_level_change`, or rewrite the file (header `version < 3`), after which rollback
+can only be append-only (`--rollback-policy append`) or refuse. For long-term/unconditional
+rollback use `--keep-source` (pristine copies under `state/tx/<txid>/sources/`) or `--backup copy`;
+both consume disk space (~2x the migrated set). `plan` prints this line on every run.
+
+## Layout
+
+```
+bin/pi-session-rehome.mjs
+lib/         paths, header, mapping, scan, preflight, plan, doctor, selftest, fixtures, snapshot
+test/        node:test suites using mkdtemp fixtures (never real ~/.pi/agent)
+scripts/     check-hardcode.mjs, gate.sh
+docs/design.md
+```
+
+Zero runtime npm dependencies (Node built-ins only), ESM, Node >= 22.19.
+
+## Gate
+
+```bash
+bash scripts/gate.sh        # check-hardcode + node --test + selftest + negative control
+node --test test/*.test.mjs
+node bin/pi-session-rehome.mjs selftest
+```
+
+Gate treats any non-zero exit, `FAIL`, `SKIP`, skipped/cancelled/todo tests as red. The negative
+control step runs `selftest --inject-bad`, which must fail; if it ever passes, the gate is red.
+
+## Design references
+
+- Full design draft (v3): `/tmp/pi-session-rehome-design-v3.md`
+- Design review/closure report: `/tmp/pi-session-rehome-design-v3-report.md`
+- Local summary and MVP-0 vs MVP-1 scope: `docs/design.md`
