@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { buildFixture } from "../lib/selftest-fixtures.mjs";
 import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
 import { runCli, isolatedArgs, quietLivenessArgs } from "./helpers.mjs";
+import { encodeBucketName } from "../lib/paths.mjs";
 
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-cli-"));
@@ -301,4 +302,87 @@ test("unknown command / unknown option exit 2 without writes", () => {
   assert.equal(unknown.status, 2);
   const badOpt = runCli(["scan", "--nope"]);
   assert.equal(badOpt.status, 2);
+});
+
+test("PI_CODING_AGENT_SESSION_DIR / --session-dir custom dir is custom/skip; --sessions-dir override unchanged", () => {
+  const { root, fixture, home } = setup();
+  try {
+    const customDir = join(root, "custom-session-dir");
+    const nestedCustomPath = join(customDir, encodeBucketName(fixture.oldApp), "x.jsonl");
+    mkdirSync(dirname(nestedCustomPath), { recursive: true });
+    writeFileSync(
+      nestedCustomPath,
+      `${JSON.stringify({ type: "session", version: 3, id: "custom-x", cwd: fixture.oldApp })}\n{"type":"message"}\n`,
+    );
+
+    const baseArgs = quietLivenessArgs(fixture);
+    const withoutSessionsDir = [];
+    for (let i = 0; i < baseArgs.length; i++) {
+      if (baseArgs[i] === "--sessions-dir") {
+        i += 1;
+        continue;
+      }
+      withoutSessionsDir.push(baseArgs[i]);
+    }
+
+    // env custom session dir (no --sessions-dir): default <agent-dir>/sessions is scanned,
+    // nested bucket-looking file under custom dir must be reported as skip-custom-session-dir.
+    const envRun = runCli(
+      ["plan", "--json", ...withoutSessionsDir, "--from", fixture.oldApp, "--to", fixture.newApp],
+      { env: { HOME: home, PI_CODING_AGENT_SESSION_DIR: customDir } },
+    );
+    assert.equal(envRun.status, 0, envRun.stderr);
+    const envPlan = JSON.parse(envRun.stdout);
+    const envCustom = envPlan.items.find((it) => it.sourcePath === nestedCustomPath);
+    assert.ok(envCustom, "nested custom dir file reported");
+    assert.equal(envCustom.status, "skip-custom-session-dir");
+    assert.ok(envPlan.conflicts.some((c) => c.class === "custom-session-dir" && c.path === nestedCustomPath));
+    assert.equal(envPlan.items.find((it) => it.sourcePath === fixture.files.parentPath).status, "move");
+    assert.ok(!envPlan.items.some((it) => it.sourcePath === nestedCustomPath && it.status === "move"));
+
+    // --session-dir option behaves the same.
+    const optionRun = runCli(
+      [
+        "plan",
+        "--json",
+        ...baseArgs,
+        "--session-dir",
+        customDir,
+        "--from",
+        fixture.oldApp,
+        "--to",
+        fixture.newApp,
+      ],
+      { env: { HOME: home } },
+    );
+    assert.equal(optionRun.status, 0, optionRun.stderr);
+    const optionPlan = JSON.parse(optionRun.stdout);
+    assert.equal(
+      optionPlan.items.find((it) => it.sourcePath === nestedCustomPath).status,
+      "skip-custom-session-dir",
+    );
+
+    // Explicit --sessions-dir pointing at that dir keeps the override semantics: scanned as bucket root.
+    const overrideRun = runCli(
+      [
+        "plan",
+        "--json",
+        ...quietLivenessArgs(fixture),
+        "--sessions-dir",
+        customDir,
+        "--from",
+        fixture.oldApp,
+        "--to",
+        fixture.newApp,
+      ],
+      { env: { HOME: home } },
+    );
+    assert.equal(overrideRun.status, 0, overrideRun.stderr);
+    const overridePlan = JSON.parse(overrideRun.stdout);
+    const overrideItem = overridePlan.items.find((it) => it.sourcePath === nestedCustomPath);
+    assert.ok(overrideItem);
+    assert.equal(overrideItem.status, "move", "explicit --sessions-dir still treats dir as bucket tree root");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

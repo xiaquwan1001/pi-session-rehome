@@ -16,6 +16,19 @@ test("negative control: tampering a non-header byte is detected by snapshot and 
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-neg-"));
   try {
     const fixture = buildFixture(root);
+    const mappings = parseCliMappings([{ from: fixture.oldApp, to: fixture.newApp, mode: "exact" }]);
+    const planBefore = buildPlan({
+      inventory: scanSessions({ sessionsDir: fixture.sessionsDir }),
+      mappings,
+      options: {
+        agentDir: fixture.agentDir,
+        procDir: join(root, "no-proc"),
+        hubDir: join(root, "no-hub"),
+        piWebDir: join(root, "no-web"),
+        panSyncDir: join(root, "no-pan"),
+      },
+    });
+    const beforeItem = planBefore.items.find((it) => it.sourcePath === fixture.files.parentPath);
     const before = snapshotTree(root);
     // mutate one byte in the non-header tail of the parent session
     const bytes = Buffer.from(readFileSync(fixture.files.parentPath));
@@ -25,6 +38,21 @@ test("negative control: tampering a non-header byte is detected by snapshot and 
     writeFileSync(fixture.files.parentPath, bytes);
     const diffs = diffSnapshots(before, snapshotTree(root));
     assert.ok(diffs.some((d) => d === `content-changed:${fixture.files.parentPath.slice(root.length + 1)}`));
+    const planAfter = buildPlan({
+      inventory: scanSessions({ sessionsDir: fixture.sessionsDir }),
+      mappings,
+      options: {
+        agentDir: fixture.agentDir,
+        procDir: join(root, "no-proc"),
+        hubDir: join(root, "no-hub"),
+        piWebDir: join(root, "no-web"),
+        panSyncDir: join(root, "no-pan"),
+      },
+    });
+    const afterItem = planAfter.items.find((it) => it.sourcePath === fixture.files.parentPath);
+    assert.notEqual(afterItem.hashes.sourceSha256, beforeItem.hashes.sourceSha256, "sourceSha256 detects tamper");
+    assert.notEqual(afterItem.hashes.nonHeaderSha256, beforeItem.hashes.nonHeaderSha256, "nonHeaderSha256 detects tamper");
+    assert.notEqual(planAfter.planChecksum, planBefore.planChecksum, "planChecksum detects tamper");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

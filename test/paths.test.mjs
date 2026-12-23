@@ -14,6 +14,7 @@ import {
   resolveAgentDir,
   resolveSessionsDir,
   resolveStateDir,
+  customSessionDirFromOptions,
 } from "../lib/paths.mjs";
 
 test("bucket encoding golden matches upstream getDefaultSessionDirPath", () => {
@@ -85,8 +86,23 @@ test("default session dir and env precedence", () => {
     resolveSessionsDir({ agentDirPath: "/x/agent", sessionsDir: "/tmp/s", env: {}, homeDir: "/home/u" }).path,
     "/tmp/s",
   );
+  // PI_CODING_AGENT_SESSION_DIR identifies a custom session dir (§5.1), not the
+  // default bucket-tree root; --sessions-dir remains the explicit root override.
   assert.equal(
     resolveSessionsDir({ agentDirPath: "/x/agent", env: { PI_CODING_AGENT_SESSION_DIR: "/tmp/env-s" }, homeDir: "/home/u" }).path,
+    "/x/agent/sessions",
+  );
+  assert.equal(
+    resolveSessionsDir({
+      agentDirPath: "/x/agent",
+      sessionsDir: "/tmp/s",
+      env: { PI_CODING_AGENT_SESSION_DIR: "/tmp/env-s" },
+      homeDir: "/home/u",
+    }).path,
+    "/tmp/s",
+  );
+  assert.equal(
+    customSessionDirFromOptions({ env: { PI_CODING_AGENT_SESSION_DIR: "/tmp/env-s" }, homeDir: "/home/u" }),
     "/tmp/env-s",
   );
   assert.equal(

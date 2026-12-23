@@ -1,14 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { buildFixture } from "../lib/selftest-fixtures.mjs";
 import { scanSessions, summarizeInventory, buildMismatchGroups } from "../lib/scan.mjs";
 import {
   buildPlan,
   canonicalJson,
+  compareCodePoints,
   computePlanChecksum,
   planChecksumInput,
   verifyPlanChecksum,
@@ -291,4 +292,272 @@ test("copy mode plan exposes copy-mode-duplicate-id warning (D6/E5 preview)", ()
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+function writeJsonl(filePath, content) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, content);
+}
+
+function quietPlanOpts(root, extra = {}) {
+  return {
+    procDir: join(root, "no-proc"),
+    hubDir: join(root, "no-hub"),
+    piWebDir: join(root, "no-web"),
+    panSyncDir: join(root, "no-pan"),
+    ...extra,
+  };
+}
+
+test("P1 moveMap: nested session parent pointing at another nested session resolves parent-moved", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-nested2nested-"));
+  try {
+    const sessionsDir = join(root, "agent", "sessions");
+    const oldCwd = join(root, "old-app");
+    const newCwd = join(root, "new-app");
+    const oldBucket = encodeBucketName(oldCwd);
+    const newBucket = encodeBucketName(newCwd);
+    const parentPath = join(sessionsDir, oldBucket, "p.jsonl");
+    writeJsonl(
+      parentPath,
+      `${JSON.stringify({ type: "session", version: 3, id: "top", cwd: oldCwd })}\n{"type":"message","id":"m1"}\n`,
+    );
+    const companionDir = join(sessionsDir, oldBucket, "p");
+    const nestedParentPath = join(companionDir, "run-0", "nested-parent.jsonl");
+    writeJsonl(
+      nestedParentPath,
+      `${JSON.stringify({ type: "session", version: 3, id: "nested-parent", cwd: oldCwd })}\n{"type":"message","id":"np1"}\n`,
+    );
+    const nestedChildPath = join(companionDir, "run-0", "nested-child.jsonl");
+    writeJsonl(
+      nestedChildPath,
+      `${JSON.stringify({
+        type: "session",
+        version: 3,
+        id: "nested-child",
+        cwd: oldCwd,
+        parentSession: nestedParentPath,
+      })}\n{"type":"message","id":"nc1"}\n`,
+    );
+
+    const mappings = parseCliMappings([{ from: oldCwd, to: newCwd, mode: "exact" }]);
+    const inv = scanSessions({ sessionsDir });
+    const plan = buildPlan({ inventory: inv, mappings, options: quietPlanOpts(root) });
+    const parent = plan.items.find((it) => it.sourcePath === parentPath);
+    assert.equal(parent.status, "move");
+    const nestedParent = parent.nestedSessions.find((n) => n.sessionId === "nested-parent");
+    const nestedChild = parent.nestedSessions.find((n) => n.sessionId === "nested-child");
+    assert.ok(nestedParent && nestedChild);
+    assert.equal(nestedChild.parentRef, "parent-moved");
+    assert.equal(
+      nestedChild.parentSession.to,
+      join(sessionsDir, newBucket, "p", "run-0", "nested-parent.jsonl"),
+    );
+    assert.equal(nestedChild.cwd.to, newCwd);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P2 conflicts: nested header-key-ambiguous and missing-header-cwd are reported with hierarchy", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-nested-conflict-"));
+  try {
+    const sessionsDir = join(root, "agent", "sessions");
+    const oldCwd = join(root, "old-app");
+    const newCwd = join(root, "new-app");
+    const oldBucket = encodeBucketName(oldCwd);
+    const parentPath = join(sessionsDir, oldBucket, "p.jsonl");
+    writeJsonl(
+      parentPath,
+      `${JSON.stringify({ type: "session", version: 3, id: "top", cwd: oldCwd })}\n{"type":"message","id":"m1"}\n`,
+    );
+    const companionDir = join(sessionsDir, oldBucket, "p");
+    const ambiguousPath = join(companionDir, "run-0", "ambiguous.jsonl");
+    writeJsonl(
+      ambiguousPath,
+      `{"type":"session","version":3,"id":"nested-amb","cwd":"${oldCwd}","cwd":"/other"}\n{"type":"message"}\n`,
+    );
+    const missingPath = join(companionDir, "run-0", "missing.jsonl");
+    writeJsonl(
+      missingPath,
+      `${JSON.stringify({ type: "session", version: 3, id: "nested-missing" })}\n{"type":"message"}\n`,
+    );
+
+    const mappings = parseCliMappings([{ from: oldCwd, to: newCwd, mode: "exact" }]);
+    const inv = scanSessions({ sessionsDir });
+    const plan = buildPlan({ inventory: inv, mappings, options: quietPlanOpts(root) });
+    const ambiguousConflict = plan.conflicts.find(
+      (c) => c.class === "header-key-ambiguous" && c.path === ambiguousPath,
+    );
+    assert.ok(ambiguousConflict, "nested header-key-ambiguous conflict reported");
+    assert.equal(ambiguousConflict.nested, true);
+    assert.equal(ambiguousConflict.parentSessionPath, parentPath);
+    assert.equal(ambiguousConflict.relativePath, "run-0/ambiguous.jsonl");
+    assert.match(ambiguousConflict.detail, /nested session under/);
+    const missingConflict = plan.conflicts.find(
+      (c) => c.class === "missing-header-cwd" && c.path === missingPath,
+    );
+    assert.ok(missingConflict, "nested missing-header-cwd conflict reported");
+    assert.equal(missingConflict.nested, true);
+    assert.equal(missingConflict.parentSessionPath, parentPath);
+    assert.equal(missingConflict.relativePath, "run-0/missing.jsonl");
+    assert.match(missingConflict.detail, /nested session under/);
+    const parent = plan.items.find((it) => it.sourcePath === parentPath);
+    assert.equal(parent.nestedSessions.find((n) => n.sessionId === "nested-amb").keyAmbiguous, true);
+    assert.equal(parent.nestedSessions.find((n) => n.sessionId === "nested-missing").missingHeaderCwd, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P2 advisory: target project .pi/settings.json sessionDir warns without blocking; invalid JSON ignored", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-settings-"));
+  try {
+    const sessionsDir = join(root, "agent", "sessions");
+    const oldCwd = join(root, "old-app");
+    const newCwd = join(root, "new-app");
+    writeJsonl(join(newCwd, ".pi", "settings.json"), JSON.stringify({ sessionDir: "local-sessions" }));
+    const oldBucket = encodeBucketName(oldCwd);
+    const sessionPath = join(sessionsDir, oldBucket, "s.jsonl");
+    writeJsonl(
+      sessionPath,
+      `${JSON.stringify({ type: "session", version: 3, id: "s", cwd: oldCwd })}\n{"type":"message"}\n`,
+    );
+    const mappings = parseCliMappings([{ from: oldCwd, to: newCwd, mode: "exact" }]);
+
+    const inv = scanSessions({ sessionsDir });
+    const plan = buildPlan({ inventory: inv, mappings, options: quietPlanOpts(root) });
+    const item = plan.items.find((it) => it.sourcePath === sessionPath);
+    assert.equal(item.status, "move", "advisory must not block move");
+    assert.ok(item.warnings.includes("target-has-project-sessiondir"));
+    const conflict = plan.conflicts.find((c) => c.class === "target-has-project-sessiondir");
+    assert.ok(conflict, "advisory conflict reported");
+    assert.equal(conflict.advisory, true);
+    assert.match(conflict.detail, /local-sessions/);
+    assert.ok(conflict.path.endsWith(join(".pi", "settings.json")));
+
+    writeJsonl(join(newCwd, ".pi", "settings.json"), "{ not valid json");
+    const inv2 = scanSessions({ sessionsDir });
+    const plan2 = buildPlan({ inventory: inv2, mappings, options: quietPlanOpts(root) });
+    assert.equal(plan2.items.find((it) => it.sourcePath === sessionPath).status, "move");
+    assert.ok(!plan2.conflicts.some((c) => c.class === "target-has-project-sessiondir"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P2 advisory: realpath(cwd) != lexical cwd emits warning without changing mapping/bucket semantics", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-realpath-"));
+  try {
+    const sessionsDir = join(root, "agent", "sessions");
+    const realOld = join(root, "real-old");
+    mkdirSync(realOld, { recursive: true });
+    const linkOld = join(root, "link-old");
+    symlinkSync(realOld, linkOld);
+    const newCwd = join(root, "new-app");
+    const oldBucket = encodeBucketName(linkOld);
+    const sessionPath = join(sessionsDir, oldBucket, "s.jsonl");
+    writeJsonl(
+      sessionPath,
+      `${JSON.stringify({ type: "session", version: 3, id: "s", cwd: linkOld })}\n{"type":"message"}\n`,
+    );
+    const mappings = parseCliMappings([{ from: linkOld, to: newCwd, mode: "exact" }]);
+    const inv = scanSessions({ sessionsDir });
+    const plan = buildPlan({ inventory: inv, mappings, options: quietPlanOpts(root) });
+    const item = plan.items.find((it) => it.sourcePath === sessionPath);
+    assert.equal(item.status, "move");
+    assert.ok(
+      item.warnings.some((w) => w.startsWith("cwd-realpath-differs:") && w.includes(linkOld)),
+      "realpath mismatch warning present",
+    );
+    assert.equal(item.targetPath, join(sessionsDir, encodeBucketName(newCwd), "s.jsonl"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P2/E2: already-migrated unresolved target reports warning and is not added to moveMap", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-e2-"));
+  try {
+    const sessionsDir = join(root, "agent", "sessions");
+    const oldCwd = join(root, "old-app");
+    const newCwd = join(root, "new-app");
+    const oldBucket = encodeBucketName(oldCwd);
+    const newBucket = encodeBucketName(newCwd);
+
+    // Target file exists but header has no cwd (cannot confirm new cwd).
+    const targetMissingCwd = join(sessionsDir, newBucket, "sess-broken.jsonl");
+    writeJsonl(
+      targetMissingCwd,
+      `${JSON.stringify({ type: "session", version: 3, id: "sess-broken" })}\n{"type":"message"}\n`,
+    );
+    // Target file exists in target bucket but header still carries the old cwd.
+    const targetOldCwd = join(sessionsDir, newBucket, "sess-old-cwd.jsonl");
+    writeJsonl(
+      targetOldCwd,
+      `${JSON.stringify({ type: "session", version: 3, id: "sess-old-cwd", cwd: oldCwd })}\n{"type":"message"}\n`,
+    );
+    // Target file exists but header is not a parseable session header at all.
+    const targetUnparsable = join(sessionsDir, newBucket, "sess-unparsable.jsonl");
+    writeJsonl(targetUnparsable, `{"type":"message","id":"not-a-header"}\n`);
+    // Missing old source path inferred from the mapping.
+    const expectedOldPath = join(sessionsDir, oldBucket, "sess-broken.jsonl");
+    // Child in old bucket points at the (missing) old parent path.
+    const childPath = join(sessionsDir, oldBucket, "child.jsonl");
+    writeJsonl(
+      childPath,
+      `${JSON.stringify({
+        type: "session",
+        version: 3,
+        id: "child",
+        cwd: oldCwd,
+        parentSession: expectedOldPath,
+      })}\n{"type":"message"}\n`,
+    );
+
+    const mappings = parseCliMappings([{ from: oldCwd, to: newCwd, mode: "exact" }]);
+    const inv = scanSessions({ sessionsDir });
+    const plan = buildPlan({ inventory: inv, mappings, options: quietPlanOpts(root) });
+
+    const unresolved = plan.conflicts.filter((c) => c.class === "already-migrated-unresolved-parent");
+    assert.equal(unresolved.length, 3);
+    const brokenConflict = unresolved.find((c) => c.path === targetMissingCwd);
+    assert.ok(brokenConflict);
+    assert.equal(brokenConflict.expectedOldPath, expectedOldPath);
+    assert.equal(brokenConflict.expectedNewCwd, newCwd);
+    assert.match(brokenConflict.detail, /missing-header-cwd/);
+    const oldCwdConflict = unresolved.find((c) => c.path === targetOldCwd);
+    assert.ok(oldCwdConflict);
+    assert.match(oldCwdConflict.detail, /non-new header cwd/);
+    const unparsableConflict = unresolved.find((c) => c.path === targetUnparsable);
+    assert.ok(unparsableConflict);
+    assert.match(unparsableConflict.detail, /unparsable-header/);
+
+    const brokenItem = plan.items.find((it) => it.sourcePath === targetMissingCwd);
+    assert.equal(brokenItem.status, "conflict-missing-header-cwd");
+    assert.ok(brokenItem.warnings.includes("already-migrated-unresolved-parent"));
+    const oldCwdItem = plan.items.find((it) => it.sourcePath === targetOldCwd);
+    assert.equal(oldCwdItem.status, "conflict-already-migrated-unresolved-parent");
+    assert.ok(oldCwdItem.warnings.includes("already-migrated-unresolved-parent"));
+
+    const child = plan.items.find((it) => it.sourcePath === childPath);
+    assert.equal(child.status, "move");
+    assert.equal(child.parentRef, "parent-dangling", "unresolved target not in moveMap");
+    assert.equal(child.header.parentSession.to, expectedOldPath);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P2 planChecksum canonical ordering uses code points, not localeCompare", () => {
+  assert.equal(compareCodePoints("B", "a"), -1, "code point B < a unlike locale collation");
+  assert.equal(compareCodePoints("\u{1F600}", "\uFFFD"), 1, "astral code point compares after U+FFFD");
+  assert.equal(compareCodePoints("a", "a"), 0);
+  const keys = ["\uFFFD", "\u{1F600}", "B", "a"].sort(compareCodePoints);
+  assert.deepEqual(keys, ["B", "a", "\uFFFD", "\u{1F600}"]);
+  const canonical = canonicalJson({ "\u{1F600}": 1, "\uFFFD": 2, B: 3, a: 4 });
+  assert.equal(
+    canonical,
+    `{${JSON.stringify("B")}:3,${JSON.stringify("a")}:4,${JSON.stringify("\uFFFD")}:2,${JSON.stringify("\u{1F600}")}:1}`,
+  );
 });

@@ -80,6 +80,26 @@ if ! grep -Eq '^FAIL ' "$neg_out"; then
   fail=1
 fi
 
+step "skip self-proof (injected SKIP must emit SKIP line and turn red)"
+skip_out="$tmpdir/selftest-skip.out"
+node bin/pi-session-rehome.mjs selftest --inject-skip >"$skip_out" 2>&1
+skip_rc=$?
+if [ "$skip_rc" -eq 0 ]; then
+  echo "gate: SKIP self-proof did NOT fail (SKIP must not count as green)"
+  fail=1
+else
+  echo "gate: SKIP self-proof correctly failed (exit $skip_rc)"
+  grep -E '^(SKIP |selftest:)' "$skip_out" || true
+fi
+if ! grep -Eq '^SKIP ' "$skip_out"; then
+  echo "gate: SKIP self-proof produced no SKIP line"
+  fail=1
+fi
+if grep -Eq '^selftest: [1-9][0-9]* checks passed$' "$skip_out"; then
+  echo "gate: SKIP self-proof reported all checks passed"
+  fail=1
+fi
+
 printf '\n== gate result ==\n'
 if [ "$fail" -eq 0 ]; then
   echo "GREEN"

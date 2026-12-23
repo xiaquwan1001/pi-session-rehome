@@ -169,3 +169,91 @@ test("analyzeHeaderFileWithHashes: source/nonHeader/plannedTarget hashes", () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function headerOfByteLength(len, id) {
+  const prefix = `{"type":"session","version":3,"id":"${id}","cwd":"/old","pad":"`;
+  const suffix = `"}`;
+  const padLen = len - Buffer.byteLength(prefix + suffix);
+  assert.ok(padLen >= 0, `header length ${len} too small for schema`);
+  return prefix + "a".repeat(padLen) + suffix;
+}
+
+test("P0 header discovery across 4KiB chunks and at the 1MiB scan boundary", () => {
+  const dir = tmpDir();
+  try {
+    const cases = [4095, 4096, 4097, 5000];
+    for (const len of cases) {
+      for (const trailingNewline of [true, false]) {
+        for (const prefix of ["", "\n{broken json\n"]) {
+          const id = `h-${len}-${trailingNewline ? "nl" : "nonl"}-${prefix ? "lead" : "plain"}`;
+          const line = headerOfByteLength(len, id);
+          assert.equal(Buffer.byteLength(line), len);
+          const file = join(dir, `${id}.jsonl`);
+          const content = prefix + line + (trailingNewline ? "\n{\"type\":\"message\"}\n" : "");
+          writeFileSync(file, content);
+          const disc = discoverHeader(file);
+          assert.equal(disc.status, "header", `len=${len} newline=${trailingNewline} lead=${Boolean(prefix)}`);
+          assert.equal(disc.header.id, id);
+          assert.equal(disc.rawLine.length, len, "complete raw line captured");
+          assert.equal(disc.lineStart, Buffer.byteLength(prefix));
+          assert.equal(disc.lineEnd, Buffer.byteLength(prefix) + len);
+          assert.equal(disc.terminatorEnd, Buffer.byteLength(prefix) + len + (trailingNewline ? 1 : 0));
+          assert.equal(disc.hadNewline, trailingNewline);
+          // rewrite works on the complete captured line across chunk boundaries
+          const scan = scanTopLevelKeys(disc.rawLine);
+          assert.equal(scan.ambiguous, false);
+          const rw = rewriteHeaderLine(disc.rawLine, scan, { newCwd: "/new" });
+          assert.equal(rw.ok, true);
+          assert.ok(rw.buffer.toString("utf8").includes(`"cwd":"/new"`));
+          assert.equal(rw.buffer.length > 0, true);
+          rmSync(file, { force: true });
+        }
+      }
+    }
+
+    // Exactly 1 MiB header line, with/without trailing newline and with/without leading bad line.
+    for (const trailingNewline of [true, false]) {
+      for (const prefix of ["", "\n{broken json\n"]) {
+        const id = `h-max-${trailingNewline ? "nl" : "nonl"}-${prefix ? "lead" : "plain"}`;
+        const line = headerOfByteLength(MAX_SESSION_HEADER_SCAN_BYTES, id);
+        assert.equal(Buffer.byteLength(line), MAX_SESSION_HEADER_SCAN_BYTES);
+        const file = join(dir, `${id}.jsonl`);
+        const content = prefix + line + (trailingNewline ? `\n{"type":"message"}\n` : "");
+        writeFileSync(file, content);
+        const disc = discoverHeader(file);
+        assert.equal(
+          disc.status,
+          "header",
+          `1MiB line newline=${trailingNewline} lead=${Boolean(prefix)}`,
+        );
+        assert.equal(disc.header.id, id);
+        assert.equal(disc.rawLine.length, MAX_SESSION_HEADER_SCAN_BYTES);
+        assert.equal(disc.lineStart, Buffer.byteLength(prefix));
+        assert.equal(disc.hadNewline, trailingNewline);
+        assert.equal(
+          disc.terminatorEnd,
+          Buffer.byteLength(prefix) + MAX_SESSION_HEADER_SCAN_BYTES + (trailingNewline ? 1 : 0),
+        );
+        rmSync(file, { force: true });
+      }
+    }
+
+    // Over the 1 MiB scan limit: line bytes exceed the limit (with or without newline/leading line).
+    for (const trailingNewline of [true, false]) {
+      for (const prefix of ["", "{broken json\n"]) {
+        const id = `h-over-${trailingNewline ? "nl" : "nonl"}-${prefix ? "lead" : "plain"}`;
+        const line = headerOfByteLength(MAX_SESSION_HEADER_SCAN_BYTES + 1, id);
+        const file = join(dir, `${id}.jsonl`);
+        writeFileSync(file, prefix + (trailingNewline ? `${line}\n` : line));
+        assert.equal(
+          discoverHeader(file).status,
+          "header-scan-limit",
+          `over limit newline=${trailingNewline} lead=${Boolean(prefix)}`,
+        );
+        rmSync(file, { force: true });
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

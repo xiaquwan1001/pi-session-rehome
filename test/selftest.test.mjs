@@ -23,3 +23,11 @@ test("selftest: green offline, no network, never touches fake HOME or real ~/.pi
     rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+test("selftest SKIP self-proof: injected SKIP emits SKIP line and is not counted as green", () => {
+  const r = runCli(["selftest", "--inject-skip"]);
+  assert.notEqual(r.status, 0, "SKIP must not exit 0");
+  assert.match(r.stdout, /^SKIP /m);
+  assert.ok(!/^selftest: [1-9][0-9]* checks passed$/m.test(r.stdout));
+  assert.match(r.stderr, /selftest: FAILED/);
+});

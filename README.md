@@ -55,7 +55,18 @@ First-screen help lists exactly five commands: `scan`, `plan`, `apply`, `verify`
   `--` + lexically resolved cwd with a single leading separator removed and `/`, `\`, `:` mapped
   to `-` + `--`. No new encoding is invented; collisions (`/a/b-c` vs `/a-b/c`) are detectable.
 - Two normalization families stay separate: lexical `resolvePath` for cwd/buckets/mappings, and
-  realpath (`canonPath`) for `parentSession` tree keys.
+  realpath (`canonPath`) for `parentSession` tree keys. `plan` warns when a mapped cwd's realpath
+  differs from its lexical path (symlinked cwd), without introducing realpath into prefix-boundary
+  or bucket-encoding decisions.
+- Platform scope: **MVP-0 targets Linux/macOS**. Upstream's win32 shell-path normalization (and
+  other Windows-specific path forms) is intentionally omitted; Windows support is deferred to
+  Phase 3. See `lib/paths.mjs` comments.
+- Custom session dirs (`--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, or a project `.pi/settings.json`
+  `sessionDir`) are orthogonal and skipped by default (`skip-custom-session-dir`, report only).
+  `PI_CODING_AGENT_SESSION_DIR` does not replace the default `<agent-dir>/sessions` bucket root;
+  only an explicit `--sessions-dir` override does. A target project's `.pi/settings.json`
+  `sessionDir` is detected as an advisory warning (`target-has-project-sessiondir`, non-blocking
+  in MVP-0; Phase 2 will block).
 - Header discovery mirrors pi: skip blank/malformed lines, take the first parseable entry; a valid
   header is `type === "session"` with string `id`; scan limit is 1 MiB (`header-scan-limit`).
 - Header rewriting (D1) is a JSON token-level scanner: only top-level `cwd`/`parentSession` value
@@ -128,6 +139,8 @@ node bin/pi-session-rehome.mjs selftest
 
 Gate treats any non-zero exit, `FAIL`, `SKIP`, skipped/cancelled/todo tests as red. The negative
 control step runs `selftest --inject-bad`, which must fail; if it ever passes, the gate is red.
+The SKIP self-proof step runs `selftest --inject-skip`, which must emit a real `SKIP` line and
+exit non-zero (SKIP never counts as green).
 
 ## Design references
 
