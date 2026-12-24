@@ -26,5 +26,13 @@
   },
   "dependencies": {},
   "devDependencies": {},
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaquwan1001/pi-session-rehome.git"
+  },
+  "homepage": "https://github.com/xiaquwan1001/pi-session-rehome#readme",
+  "bugs": {
+    "url": "https://github.com/xiaquwan1001/pi-session-rehome/issues"
+  },
   "license": "MIT"
 }
