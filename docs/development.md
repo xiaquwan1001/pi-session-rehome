@@ -196,3 +196,20 @@ node scripts/check-pack.mjs                           # 真实 tarball 白名单
   并在提交 Evidence 中写明旧实现回放为红。复核结论与独立审计材料归档进 `docs/design/`。
 - **交付物格式**：子代理返回应包含改动文件列表、可执行的验证命令与实际结果、剩余风险；
   不在文档中记录具体模型名或本机账户信息（遵守第 5 节零硬编码门禁）。
+
+## 8. 事故记录
+
+### 2026-12-24 本地仓库被发布后清理命令删除
+
+- **经过**：v0.1.0 发布到 npm、推送到 GitHub 与 USTC GitLab 后，发布清理命令在
+  `2026-12-24T04:33:15Z` 执行 `tar -czf /tmp/pi-session-rehome-local-*.tar.gz pi-session-rehome`
+  后紧接 `rm -rf pi-session-rehome`（原意是“移除本地包，只保留 npm 部署”）。当时 agent 会话的
+  cwd 就在该目录内，删除后后续 shell 调用报 `getcwd() failed` / `Working directory does not exist`。
+- **结论**：不是发布前检查（`scripts/gate.sh` / `scripts/check-pack.mjs`）误删；是显式清理命令
+  按预期执行。目录未进入外层 `agent-utility` 的 git 索引，但独立 git 仓已推远端且保留备份，
+  无数据丢失。
+- **恢复**：`tar -xzf /tmp/pi-session-rehome-local-20261224-123315.tar.gz` 解回
+  `pi-related/pi-packages/pi-session-rehome`，`git status` 干净、HEAD `c70b85d`；
+  npm 全局包 `pi-session-rehome@0.1.0` 同时保留。
+- **改进**：清理命令中执行 `rm -rf` 前先 `cd` 到父目录或工作区外并断言目标存在；不要在会话
+  cwd 位于待删目录时执行删除。发布清理只删除明确的本地检出，不删除 `~/.local/state/pi-session-rehome`。
