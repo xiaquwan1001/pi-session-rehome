@@ -4,7 +4,7 @@ Offline CLI that migrates **pi session ownership** after a directory rename or m
 `old cwd -> new cwd` mapping and rewrites only the session JSONL header metadata fields
 (`cwd` / `parentSession`), relocates the session bucket and its paired companion directory.
 It is **not** a pi plugin: it never starts pi, never loads extensions, never touches the network,
-and never writes `~/.pi/agent` except the migration targets in a future `apply` phase.
+and never writes `~/.pi/agent` except the migration targets during an explicit `apply` run.
 
 Current release: **MVP-1**. `scan` and `plan` are read-only; `apply` executes a transactional
 migration (default dry-run; real writes require `--yes` or `--plan <file> --yes`), and `verify` /
@@ -173,7 +173,7 @@ skipped and only reported in MVP-0.
 
 > `rollback-window: 目标文件被 pi 打开后只能 append 或拒绝；需要长期回滚请用 --keep-source 或 --backup copy`
 
-Default future `apply` behavior is `--mode move` + `--backup header`. Rollback is only clean while
+Default `apply` behavior is `--mode move` + `--backup header`. Rollback is only clean while
 the target file has not been opened by pi. Opening a session in pi may append a trailing newline,
 append a `thinking_level_change`, or rewrite the file (header `version < 3`), after which rollback
 can only be append-only (`--rollback-policy append`) or refuse. For long-term/unconditional

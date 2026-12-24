@@ -257,3 +257,62 @@ test("rollback preconditions: unknown tx, token-free usage (exit 2), unreadable 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+
+test("P2-6 whole-tx refuse labels partial-refuse contract in JSON and text output (zero-write refusal)", () => {
+  const { root, fx } = setup({ includeCompanion: false, includeChild: false, includeArtifacts: false, includeOrphan: false });
+  try {
+    const applied = applyOnce(fx);
+    const after = pathsAfter(fx);
+    writeFileSync(after.targetTop, readFileSync(after.targetTop, "utf8") + "tampered\n");
+    const before = snapshotTree(fx.sessionsDir);
+
+    const rbJson = cli(fx, ["rollback", "--tx", applied.txid, ...migrateArgs(fx), "--json"]);
+    assert.equal(rbJson.status, 7, rbJson.stderr + rbJson.stdout);
+    const out = JSON.parse(rbJson.stdout);
+    assert.equal(out.status, "refused");
+    assert.equal(out.code, "append-only-needs-policy");
+    assert.equal(out.contract, "partial-refuse");
+    assert.equal(out.partialRefuse, true);
+    assert.deepEqual(diffSnapshots(before, snapshotTree(fx.sessionsDir)), [], "refusal writes nothing");
+
+    const rbText = cli(fx, ["rollback", "--tx", applied.txid, ...migrateArgs(fx)]);
+    assert.equal(rbText.status, 7, rbText.stderr + rbText.stdout);
+    assert.match(rbText.stdout, /partial-refuse/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P2-12 clean rollback removes empty target bucket created by tx; sessions tree restored byte-for-byte", () => {
+  const { root, fx } = setup();
+  try {
+    const before = snapshotTree(fx.sessionsDir);
+    const applied = applyOnce(fx);
+    const after = pathsAfter(fx);
+    const targetBucket = join(fx.sessionsDir, fx.newBucket);
+    assert.equal(existsSync(targetBucket), true);
+    assert.equal(existsSync(after.targetTop), true);
+
+    const rb = cli(fx, ["rollback", "--tx", applied.txid, ...migrateArgs(fx), "--json"]);
+    assert.equal(rb.status, 0, rb.stderr + rb.stdout);
+    const out = JSON.parse(rb.stdout);
+    assert.equal(out.status, "rolled-back");
+    assert.ok(out.bucketsRemoved.includes(targetBucket), "created target bucket reported removed");
+    assert.equal(existsSync(targetBucket), false, "empty target bucket removed after rollback");
+
+    const afterRollback = snapshotTree(fx.sessionsDir);
+    const normalize = (snap) => {
+      const out = {};
+      for (const [key, value] of Object.entries(snap)) {
+        if (value.type === "file") out[key] = { type: "file", size: value.size, sha256: value.sha256 };
+        else if (value.type === "dir") out[key] = { type: "dir" };
+        else out[key] = value;
+      }
+      return out;
+    };
+    assert.deepEqual(normalize(afterRollback), normalize(before), "sessions tree restored byte-for-byte (same entries/contents)");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { userInfo } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { buildFixture } from "../lib/selftest-fixtures.mjs";
 import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
 import { buildPlan, verifyPlanChecksum } from "../lib/plan.mjs";
@@ -113,6 +113,40 @@ test("negative control: check-hardcode fails on injected username/home/IP and pa
     });
     assert.equal(clean.status, 0, clean.stdout + clean.stderr);
     assert.match(clean.stdout, /check-hardcode: clean/);
+
+    // HOME env is not trusted for identifier guarding: changing HOME to a generic name must
+    // not make the repo fail (node/user/runner/ci/home are common source substrings).
+    for (const fakeHome of ["node", "runner", "ci", "home", "user"]) {
+      const envSensitive = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "check-hardcode.mjs")], {
+        encoding: "utf8",
+        cwd: REPO_ROOT,
+        env: { ...process.env, HOME: join(root, fakeHome) },
+      });
+      assert.equal(envSensitive.status, 0, `HOME=${fakeHome}: ${envSensitive.stdout}${envSensitive.stderr}`);
+    }
+    const generic = join(root, "generic.txt");
+    writeFileSync(generic, "node user runner ci home /home/user /home/node\n");
+    const genericRun = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "check-hardcode.mjs"), generic], {
+      encoding: "utf8",
+    });
+    assert.equal(genericRun.status, 0, `generic names must not be flagged: ${genericRun.stdout}${genericRun.stderr}`);
+
+    // Real local absolute home path is still detected even when HOME env is redirected.
+    let realHome = "";
+    try {
+      realHome = userInfo().homedir;
+    } catch {
+      realHome = homedir();
+    }
+    assert.ok(realHome && realHome.length > 1, "real home available");
+    const realHomeBad = join(root, "real-home.txt");
+    writeFileSync(realHomeBad, `secret=${realHome}/.pi/agent\n`);
+    const realHomeRun = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "check-hardcode.mjs"), realHomeBad], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: join(root, "runner") },
+    });
+    assert.equal(realHomeRun.status, 1, `real home path must fail: ${realHomeRun.stdout}${realHomeRun.stderr}`);
+    assert.match(realHomeRun.stdout, /absolute-home-path|local-username-or-home/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -14,14 +14,17 @@ const REPO_ROOT = resolve(dirname(SELF), "..");
 const SKIP_DIRS = new Set([".git", "node_modules", ".cache"]);
 const BINARY_EXT = /\.(png|jpg|jpeg|gif|webp|ico|pdf|gz|tgz|zip|so|node|wasm)$/i;
 
-const username = (() => {
+// Use the real OS account identity, not $HOME: tests and CI often point HOME at a temp
+// directory (or a generic name like node/runner) and the gate must not become env-sensitive.
+const account = (() => {
   try {
-    return userInfo().username;
+    return userInfo();
   } catch {
-    return "";
+    return null;
   }
 })();
-const home = (() => {
+const username = account?.username ?? "";
+const home = account?.homedir || (() => {
   try {
     return homedir();
   } catch {
@@ -29,7 +32,44 @@ const home = (() => {
   }
 })();
 const homeBase = home ? basename(home) : "";
-const sensitiveNames = [...new Set([username, homeBase].filter((n) => n && n.length >= 3 && n !== "root"))];
+// Generic account/home names are common substrings in code/docs (node, user, runner, ci, home);
+// guarding them creates false positives, so only guard the real local identifier when specific.
+const GENERIC_ACCOUNT_NAMES = new Set([
+  "root",
+  "node",
+  "user",
+  "users",
+  "runner",
+  "ci",
+  "home",
+  "test",
+  "tester",
+  "ubuntu",
+  "debian",
+  "app",
+  "appuser",
+  "builder",
+  "agent",
+  "admin",
+  "administrator",
+  "dev",
+  "developer",
+  "sandbox",
+  "vagrant",
+  "ec2-user",
+  "git",
+  "github",
+  "docker",
+  "container",
+  "guest",
+  "pi",
+  "core",
+  "staff",
+]);
+const sensitiveNames = [...new Set([username, homeBase].filter((n) => {
+  if (!n || n.length < 3) return false;
+  return !GENERIC_ACCOUNT_NAMES.has(n.toLowerCase());
+}))];
 
 function ipv4Hits(line) {
   const hits = [];
