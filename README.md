@@ -260,6 +260,6 @@ exit non-zero (SKIP never counts as green).
 
 ## Design references
 
-- Full design draft (v3): `/tmp/pi-session-rehome-design-v3.md`
-- Design review/closure report: `/tmp/pi-session-rehome-design-v3-report.md`
+- Design archive (`docs/design/README.md`): `v1-draft.md`, `v2.md`, `v3.md`, `v3-report.md`,
+  `review.md`, `upstream-research.md`, `audit-cross-review.md`
 - Local summary and MVP-0 vs MVP-1 scope: `docs/design.md`

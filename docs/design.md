@@ -1,8 +1,9 @@
 # Design summary (MVP-0 + MVP-1 implementation notes)
 
-Full design draft v3 lives outside the repo at `/tmp/pi-session-rehome-design-v3.md` (1003 lines).
-Review/closure report: `/tmp/pi-session-rehome-design-v3-report.md`. This file is a short pointer
-summary, not a copy.
+Full design archive lives in `docs/design/` (`v3.md` 1015 lines, `v3-report.md`, `v2.md`,
+`v1-draft.md`, `upstream-research.md`, `audit-cross-review.md`, `review.md`; see
+`docs/design/README.md` for original sources and hashes). This file is a short pointer summary,
+not a copy.
 
 Baseline checked against: local pi source `pi-upstream@3c8a2cc`
 (`@earendil-works/pi-coding-agent` 1.7.0). CLI runtime imports zero pi packages.
