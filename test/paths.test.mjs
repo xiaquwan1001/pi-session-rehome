@@ -15,6 +15,8 @@ import {
   resolveSessionsDir,
   resolveStateDir,
   customSessionDirFromOptions,
+  resolveMailboxDir,
+  resolveAutoStateDir,
 } from "../lib/paths.mjs";
 
 test("bucket encoding golden matches upstream getDefaultSessionDirPath", () => {
@@ -110,4 +112,44 @@ test("default session dir and env precedence", () => {
     "/tmp/xdg/pi-session-rehome",
   );
   assert.equal(resolveStateDir({ stateDir: "/tmp/st", env: {}, homeDir: "/home/u" }).path, "/tmp/st");
+});
+
+
+test("F1 resolveMailboxDir: PI_MAILBOX_DIR > HOME default; never follows agent dir", () => {
+  const def = resolveMailboxDir({ env: { PI_CODING_AGENT_DIR: "/custom/agent" }, homeDir: "/home/u" });
+  assert.equal(def.path, "/home/u/.pi/agent/mailbox");
+  assert.equal(def.source, "default");
+  const over = resolveMailboxDir({
+    env: { PI_MAILBOX_DIR: "  /tmp/mbx  ", PI_CODING_AGENT_DIR: "/custom/agent" },
+    homeDir: "/home/u",
+  });
+  assert.equal(over.path, "/tmp/mbx");
+  assert.equal(over.source, "env:PI_MAILBOX_DIR");
+  const tilde = resolveMailboxDir({ env: { PI_MAILBOX_DIR: "~/mbox" }, homeDir: "/home/u" });
+  assert.equal(tilde.path, "/home/u/mbox");
+  assert.equal(tilde.source, "env:PI_MAILBOX_DIR");
+  const blank = resolveMailboxDir({ env: { PI_MAILBOX_DIR: "   " }, homeDir: "/home/u" });
+  assert.equal(blank.path, "/home/u/.pi/agent/mailbox");
+  assert.equal(blank.source, "default");
+});
+
+test("F2 resolveAutoStateDir: PI_AUTO_AGENT_STATE > <agent-dir>/state/auto", () => {
+  const def = resolveAutoStateDir({ agentDirPath: "/custom/agent", env: {}, homeDir: "/home/u" });
+  assert.equal(def.path, "/custom/agent/state/auto");
+  assert.equal(def.source, "derived:<agent-dir>/state/auto");
+  const over = resolveAutoStateDir({
+    agentDirPath: "/custom/agent",
+    env: { PI_AUTO_AGENT_STATE: "  /tmp/auto  " },
+    homeDir: "/home/u",
+  });
+  assert.equal(over.path, "/tmp/auto");
+  assert.equal(over.source, "env:PI_AUTO_AGENT_STATE");
+  const blank = resolveAutoStateDir({
+    agentDirPath: "/custom/agent",
+    env: { PI_AUTO_AGENT_STATE: "   " },
+    homeDir: "/home/u",
+  });
+  assert.equal(blank.path, "/custom/agent/state/auto");
+  assert.equal(blank.source, "derived:<agent-dir>/state/auto");
+  assert.equal(resolveAutoStateDir({ agentDirPath: null, env: {}, homeDir: "/home/u" }), null);
 });

@@ -31,8 +31,12 @@ Implemented:
   `mismatchGroups`, `conflicts`, `planChecksum` canonical input (`--print-checksum-input`),
   `--fail-on-live` opt-in exit 5. `plan` never exits 5 by default.
 - Liveness (read-only): `/proc/<pid>/{cwd,cmdline}` scan (fake-dir testable), session-integrity
-  owners/claims, mailbox presence (including `sessionFile: null`), state/auto, pi-hub boot
-  configs, pi-web sessiond owner, pan-sync lock, freshness window; declared blind spots.
+  owners/claims (real layout below), mailbox presence (including `sessionFile: null`) under the
+  registry root `PI_MAILBOX_DIR` > `~/.pi/agent/mailbox` (F1; default does **not** follow
+  `PI_CODING_AGENT_DIR`/`--agent-dir`), state/auto (`PI_AUTO_AGENT_STATE` > `<agentDir>/state/auto`,
+  F2; scans `session-*.json` + `timers/` + `bg/` + `waiting/`), pi-hub boot configs, pi-web
+  sessiond owner, pan-sync lock, freshness window; declared blind spots. `doctor` prints the
+  mailbox root/source and a read-only state/auto inventory.
 - `selftest` hidden dev/CI command (temp-dir fixtures only, no network, `--inject-bad` negative
   control), `scripts/check-hardcode.mjs`, `scripts/gate.sh`.
 
@@ -72,6 +76,35 @@ Deferred:
   `--rollback-policy append` opt-in, Windows.
 - **Phase 3**: optional `/find-old-sessions` extension command, external TUI, custom sessionDir
   header-only opt-in (`--rewrite-custom-session-dir-headers`), docs cross-link with pi-relay.
+
+## Audit cross-inclusion F1-F4 (2026-12-24)
+
+Derived from the independent plugin audit (`plugin-audit-20261224`); no plugin dependency is
+imported and no plugin was changed.
+
+- **F1 mailbox root:** `resolveMailboxDir({env,homeDir})` = `PI_MAILBOX_DIR` (non-empty) >
+  `join(homeDir, ".pi", "agent", "mailbox")`; default deliberately ignores
+  `PI_CODING_AGENT_DIR` / `--agent-dir`. Preflight scans `<mailbox>/presence`; doctor reports the
+  root and source (`env:PI_MAILBOX_DIR` / `default`). Fixtures use a fake `HOME` or
+  `PI_MAILBOX_DIR`; old `<agent-dir>/mailbox` is not the root.
+- **F2 state/auto:** root `PI_AUTO_AGENT_STATE` (non-empty) > `<agentDir>/state/auto`. Scanned:
+  top-level `session-<pid>.json`, `timers/*.json`, `bg/*.json`, `waiting/*.json`; live pid with
+  matching sessionId/cwd/sessionFile blocks. Full surface: `next/sha256(cwd).slice(0,8).json`,
+  `takeover/`, `audit.log`, `boot-consumed/`, `boot-done/`. `audit.log`/`boot-consumed/`/
+  `boot-done/` are inventory-only in doctor (contents never scanned); `next/` markers are
+  cwd-hash keyed and are not rewritten by rehome, so migration leaves them orphaned. They are
+  reported as non-blocking advisory `auto-next-marker-orphan` in plan/doctor, never blocking.
+- **F3 corrected references:** session-spawn state is written/consumed by
+  `pi-peer-agent/src/state.mjs` (old `pi-taskboard/pump.mjs` reference is obsolete/historical);
+  taskboard uses `tasks` as primary, while `task_members` remains a historical schema legacy with
+  no callers. `state/auto` inventory is complete as above. Rehome only reports these surfaces.
+- **F4 session-integrity real layout:** `owners/<key>.owner.json`, `owners/<key>.lock/`,
+  `owners/lock-steals.log`, claims `<key>-<pid>[-instance].json`. Preflight skips `.lock/`
+  directories and `lock-steals.log`, supports real claim names, and intentionally keeps
+  conservative blocking for live matches: owner `mode: owner|viewer` and claim roles
+  `session|follower-writing|follower|viewer` all block. `viewer`/`follower` are non-writers in the
+  plugin but are not relaxed here (false negative cost > false positive cost); README and doctor
+  state this policy.
 
 ## Test classification (E4)
 

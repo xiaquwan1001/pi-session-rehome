@@ -101,14 +101,53 @@ automatically recovers unfinished transactions before applying.
   areas; `rollback` only writes under those plus the recorded source paths. Tests always use
   `mkdtemp` fixtures with explicit `--sessions-dir`/`--state-dir`/`--agent-dir` and liveness dirs.
 - `plan` reads pointer files for its liveness panel (`session-integrity/owners|claims`,
-  `mailbox/presence`, `state/auto`, pi-hub `boot-sessions.json`, `~/.pi-web/sessiond-owner.json`,
-  pan-sync lock, `/proc/<pid>/{cwd,cmdline}`) but **only reads**. `plan` does **not** exit `5`
+  `mailbox/presence` under the registry root, `state/auto` top-level + `timers|bg|waiting`,
+  pi-hub `boot-sessions.json`, `~/.pi-web/sessiond-owner.json`, pan-sync lock,
+  `/proc/<pid>/{cwd,cmdline}`) but **only reads**. `plan` does **not** exit `5`
   because of live signals (it reports them); pass `--fail-on-live` to opt in to exit `5`.
+- `scan --doctor` prints the resolved `mailbox` root and source (`PI_MAILBOX_DIR` = `env:PI_MAILBOX_DIR`,
+  otherwise `~/.pi/agent/mailbox` = `default`), the `autoState` root (`PI_AUTO_AGENT_STATE` >
+  `<agent-dir>/state/auto`), read-only state/auto inventory, and the session-integrity conservative
+  blocking policy.
 - Liveness has declared blind spots: `--no-extensions` sessions (no presence/owner/claim
   pointers), non-local/NFS clients, new pi processes started between plan and apply, and missing
   `/proc` on macOS/other platforms (reported as `process-scan-unavailable`).
 - `plan` does not replace apply-time drift checks (item `sourceSize`/`sourceMtimeMs`/hashes are the
   drift basis for MVP-1).
+
+## Liveness path rules and audit cross-inclusion (F1-F4)
+
+These rules mirror the real plugin layouts without importing any plugin code (audit
+cross-inclusion F1-F4, 2026-12-24):
+
+- **Mailbox root (F1):** `PI_MAILBOX_DIR` (non-empty) wins, otherwise
+  `~/.pi/agent/mailbox`. It deliberately does **not** follow `PI_CODING_AGENT_DIR` or
+  `--agent-dir`; a custom agent dir still checks the registry mailbox root. `doctor` prints the
+  resolved root and its source (`env:PI_MAILBOX_DIR` or `default`). Tests use a fake `HOME` or
+  `PI_MAILBOX_DIR` so they never read the real `~/.pi/agent`.
+- **state/auto (F2):** root is `PI_AUTO_AGENT_STATE` (non-empty) > `<agent-dir>/state/auto`.
+  Preflight scans top-level `session-<pid>.json` plus `timers/*.json`, `bg/*.json` and
+  `waiting/*.json`; a live pid matching a planned session (sessionId/cwd/sessionFile) is a
+  blocking `live-auto` signal. The complete state/auto surface also contains
+  `next/sha256(cwd).slice(0,8).json`, `takeover/`, `audit.log`, `boot-consumed/` and
+  `boot-done/`. `audit.log`, `boot-consumed/` and `boot-done/` are **inventory-only in doctor**
+  (contents are never scanned); `next/` markers are cwd-hash keyed and are **not rewritten** by
+  rehome, so after a cwd move they become orphans. They are reported as a non-blocking advisory
+  (`auto-next-marker-orphan`) in `plan` and `doctor`, never a blocking signal.
+- **session-integrity real layout (F4):** `owners/<key>.owner.json`,
+  `owners/<key>.lock/` (critical-section directory), `owners/lock-steals.log`, and claims named
+  `<key>-<pid>[-instance].json`. Preflight skips `owners/<key>.lock/` directories and
+  `owners/lock-steals.log` (they are not pointers), supports the real claim filename shape, and
+  keeps **deliberate conservative blocking** for live matches: owner pointer `mode: owner|viewer`
+  and claim roles `session|follower-writing|follower|viewer` all block. `viewer`/`follower` are
+  non-writers in the plugin, but rehome does not relax them because the cost of a false negative
+  (migrating a session another live process may still touch) is higher than a false positive;
+  `doctor` and `plan` state this policy explicitly.
+- **Other data-plane references (F3, corrected):** `state/session-spawn/spawns/<id>.json` is
+  written/consumed by `pi-peer-agent/src/state.mjs` (the old `pi-taskboard/pump.mjs` reference is
+  obsolete/historical). In `state/taskboard`, `tasks` is the live source; `task_members` remains in
+  the schema as historical legacy with no active callers. Rehome only reports these surfaces
+  (never rewrites them).
 
 ## What plan does (MVP-0 semantics)
 

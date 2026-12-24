@@ -32,6 +32,8 @@ function setup() {
 function planOpts(fixture, overrides = {}) {
   return {
     agentDir: fixture.agentDir,
+    env: {},
+    homeDir: fixture.home,
     procDir: fixture.procDir,
     hubDir: fixture.hubDir,
     piWebDir: fixture.piWebDir,
@@ -225,6 +227,8 @@ test("planChecksum: stable, ignores generatedAt/summary/warnings/liveness, react
     const inv = scanSessions({ sessionsDir: fixture.sessionsDir });
     const opts = {
       agentDir: fixture.agentDir,
+      env: {},
+      homeDir: fixture.home,
       procDir: join(fixture.root, "no-proc"),
       hubDir: join(fixture.root, "no-hub"),
       piWebDir: join(fixture.root, "no-web"),
@@ -301,6 +305,8 @@ function writeJsonl(filePath, content) {
 
 function quietPlanOpts(root, extra = {}) {
   return {
+    env: {},
+    homeDir: join(root, "fake-home"),
     procDir: join(root, "no-proc"),
     hubDir: join(root, "no-hub"),
     piWebDir: join(root, "no-web"),

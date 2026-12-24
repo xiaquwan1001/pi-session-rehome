@@ -1,0 +1,277 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { encodeBucketName } from "../lib/paths.mjs";
+import { runCli, REPO_ROOT } from "./helpers.mjs";
+
+function ensureDir(p) {
+  mkdirSync(p, { recursive: true });
+}
+function writeText(filePath, text) {
+  ensureDir(join(filePath, ".."));
+  writeFileSync(filePath, text);
+}
+function writeJsonFile(filePath, value) {
+  writeText(filePath, JSON.stringify(value));
+}
+
+function findDeadPid() {
+  for (let pid = 999999; pid > 1000; pid--) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if (error && error.code === "ESRCH") return pid;
+    }
+  }
+  return 2147483646;
+}
+
+function setupMinimal() {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-f1f4-"));
+  const agentDir = join(root, "custom-agent");
+  const sessionsDir = join(agentDir, "sessions");
+  const oldCwd = join(root, "old-app");
+  const newCwd = join(root, "new-app");
+  const bucket = encodeBucketName(oldCwd);
+  const sessionPath = join(sessionsDir, bucket, "s.jsonl");
+  ensureDir(join(sessionsDir, bucket));
+  writeText(
+    sessionPath,
+    `${JSON.stringify({ type: "session", version: 3, id: "sess-f1", timestamp: "t", cwd: oldCwd })}\n{"type":"message","id":"m1"}\n`,
+  );
+  const fakeHome = join(root, "fake-home");
+  ensureDir(fakeHome);
+  const quiet = [
+    "--proc-dir",
+    join(root, "no-proc"),
+    "--hub-dir",
+    join(root, "no-hub"),
+    "--pi-web-dir",
+    join(root, "no-web"),
+    "--pan-sync-dir",
+    join(root, "no-pan"),
+    "--fresh-window",
+    "0",
+  ];
+  const baseArgs = ["--agent-dir", agentDir, "--sessions-dir", sessionsDir, ...quiet];
+  const mapArgs = ["--from", oldCwd, "--to", newCwd];
+  return { root, agentDir, sessionsDir, oldCwd, newCwd, sessionPath, fakeHome, baseArgs, mapArgs, alivePid: process.pid, deadPid: findDeadPid() };
+}
+
+function runPlan(fx, env = {}, extra = []) {
+  const r = runCli(["plan", "--json", ...fx.baseArgs, ...fx.mapArgs, ...extra], { env: { HOME: fx.fakeHome, ...env } });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+function runDoctor(fx, env = {}) {
+  const r = runCli(
+    ["scan", "--doctor", "--json", ...fx.baseArgs, "--state-dir", join(fx.root, "doctor-state")],
+    { env: { HOME: fx.fakeHome, ...env } },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+test("F1 mailbox root: fake HOME default hits presence with custom --agent-dir; old <agentDir>/mailbox is not the root", () => {
+  const fx = setupMinimal();
+  try {
+    const presence = {
+      pid: fx.alivePid,
+      sessionFile: null,
+      sessionId: "sess-f1",
+      cwd: fx.oldCwd,
+      heartbeatAt: "2026-01-01T00:00:00.000Z",
+    };
+    // Place presence only in the wrong old path <agentDir>/mailbox: default fake HOME must not read it.
+    writeJsonFile(join(fx.agentDir, "mailbox", "presence", `${fx.alivePid}.json`), presence);
+    const planWrong = runPlan(fx);
+    assert.equal(planWrong.liveness.live.some((l) => l.class === "live-presence"), false, "old <agentDir>/mailbox path must not be the root");
+    assert.equal(planWrong.liveness.roots.mailbox.path, join(fx.fakeHome, ".pi", "agent", "mailbox"));
+    assert.equal(planWrong.liveness.roots.mailbox.source, "default");
+
+    // Place presence in the real rule root under fake HOME: hit with custom --agent-dir.
+    writeJsonFile(join(fx.fakeHome, ".pi", "agent", "mailbox", "presence", `${fx.alivePid}.json`), presence);
+    const planDefault = runPlan(fx);
+    assert.ok(planDefault.liveness.live.some((l) => l.class === "live-presence"), "fake HOME default root presence hits");
+    const doctor = runDoctor(fx);
+    assert.equal(doctor.paths.mailbox.path, join(fx.fakeHome, ".pi", "agent", "mailbox"));
+    assert.equal(doctor.paths.mailbox.source, "default");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("F1 mailbox root: PI_MAILBOX_DIR override hits and doctor records env source", () => {
+  const fx = setupMinimal();
+  try {
+    const customMailbox = join(fx.root, "custom-mailbox");
+    writeJsonFile(join(customMailbox, "presence", `${fx.alivePid}.json`), {
+      pid: fx.alivePid,
+      sessionFile: fx.sessionPath,
+      sessionId: "sess-f1",
+      cwd: fx.oldCwd,
+    });
+    const env = { PI_MAILBOX_DIR: customMailbox };
+    const plan = runPlan(fx, env);
+    assert.ok(plan.liveness.live.some((l) => l.class === "live-presence"), "PI_MAILBOX_DIR presence hits");
+    assert.equal(plan.liveness.roots.mailbox.path, customMailbox);
+    assert.equal(plan.liveness.roots.mailbox.source, "env:PI_MAILBOX_DIR");
+    const doctor = runDoctor(fx, env);
+    assert.equal(doctor.paths.mailbox.path, customMailbox);
+    assert.equal(doctor.paths.mailbox.source, "env:PI_MAILBOX_DIR");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("F2 state/auto: scans session-*.json + timers/bg/waiting, ignores dead pids", () => {
+  const fx = setupMinimal();
+  try {
+    const autoDir = join(fx.agentDir, "state", "auto");
+    const record = { pid: fx.alivePid, cwd: fx.oldCwd, sessionId: "sess-f1" };
+    writeJsonFile(join(autoDir, `session-${fx.alivePid}.json`), record);
+    for (const area of ["timers", "bg", "waiting"]) {
+      writeJsonFile(join(autoDir, area, `${fx.alivePid}.json`), record);
+    }
+    // dead entries in subdirs must not block/report
+    writeJsonFile(join(autoDir, "timers", `${fx.deadPid}.json`), {
+      pid: fx.deadPid,
+      cwd: fx.oldCwd,
+      sessionId: "sess-f1",
+    });
+    const plan = runPlan(fx);
+    const autoLive = plan.liveness.live.filter((l) => l.class === "live-auto");
+    const areas = new Set(autoLive.map((l) => l.area));
+    for (const area of ["session", "timers", "bg", "waiting"]) {
+      assert.ok(areas.has(area), `state/auto area ${area} scanned`);
+    }
+    assert.equal(autoLive.some((l) => String(l.detail).includes(String(fx.deadPid))), false, "dead pid ignored");
+    assert.equal(plan.liveness.roots.autoState.path, autoDir);
+    assert.equal(plan.liveness.roots.autoState.source, "derived:<agent-dir>/state/auto");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("F2 state/auto: PI_AUTO_AGENT_STATE override hits when agentDir default root is empty", () => {
+  const fx = setupMinimal();
+  try {
+    const autoOverride = join(fx.root, "override-auto");
+    writeJsonFile(join(autoOverride, "waiting", `${fx.alivePid}.json`), {
+      pid: fx.alivePid,
+      cwd: fx.oldCwd,
+      sessionId: "sess-f1",
+    });
+    const env = { PI_AUTO_AGENT_STATE: autoOverride };
+    const plan = runPlan(fx, env);
+    const autoLive = plan.liveness.live.filter((l) => l.class === "live-auto");
+    assert.ok(autoLive.some((l) => l.area === "waiting"), "override waiting entry hits");
+    assert.equal(plan.liveness.roots.autoState.path, autoOverride);
+    assert.equal(plan.liveness.roots.autoState.source, "env:PI_AUTO_AGENT_STATE");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("F2 state/auto: audit.log/boot-consumed/boot-done not scanned; next marker orphan is advisory only and never blocks apply", () => {
+  const fx = setupMinimal();
+  try {
+    const autoDir = join(fx.agentDir, "state", "auto");
+    const record = { pid: fx.alivePid, cwd: fx.oldCwd, sessionId: "sess-f1" };
+    writeText(join(autoDir, "audit.log"), `${JSON.stringify(record)}\n`);
+    ensureDir(join(autoDir, "boot-consumed", "home-u-old-app-0c013f8b"));
+    ensureDir(join(autoDir, "boot-done", "home-u-old-app-0c013f8b"));
+    const tag = createHash("sha256").update(fx.oldCwd).digest("hex").slice(0, 8);
+    const markerPath = join(autoDir, "next", `${tag}.json`);
+    const markerText = JSON.stringify({ version: 1, pid: fx.deadPid, sessionId: "sess-f1", cwd: fx.oldCwd, next: "continue" });
+    writeText(markerPath, markerText);
+
+    const plan = runPlan(fx);
+    assert.equal(plan.liveness.live.some((l) => l.class === "live-auto"), false, "audit.log/boot-*/next not reported as live-auto");
+    assert.ok(plan.liveness.advisories.some((a) => a.class === "auto-next-marker-orphan"), "next marker orphan advisory present");
+    const conflict = plan.conflicts.find((c) => c.class === "auto-next-marker-orphan");
+    assert.ok(conflict && conflict.advisory === true, "plan reports advisory conflict");
+
+    const doctor = runDoctor(fx);
+    assert.equal(doctor.autoState.inventory.auditLog.exists, true);
+    assert.equal(doctor.autoState.inventory.bootConsumed.dirs, 1);
+    assert.equal(doctor.autoState.inventory.bootDone.dirs, 1);
+    assert.ok(doctor.autoState.inventory.nextMarkers.some((m) => m.file === `${tag}.json` && m.cwd === fx.oldCwd));
+    assert.equal(doctor.liveness.live.some((l) => l.class === "live-auto"), false);
+    assert.ok(doctor.liveness.advisories.some((a) => a.class === "auto-next-marker-orphan"));
+
+    // advisory must not block apply; next marker is not rewritten
+    const stateDir = join(fx.root, "apply-state");
+    const applyRun = runCli(
+      ["apply", "--yes", "--ignore-fresh", "--json", ...fx.baseArgs, "--state-dir", stateDir, ...fx.mapArgs],
+      { env: { HOME: fx.fakeHome } },
+    );
+    assert.equal(applyRun.status, 0, applyRun.stderr + applyRun.stdout);
+    assert.equal(JSON.parse(applyRun.stdout).status, "applied");
+    assert.equal(readFileSync(markerPath, "utf8"), markerText, "next marker untouched");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("F4 session-integrity real layout: .lock/ and lock-steals.log skipped; real claim names and viewer/follower roles still block; docs describe conservative policy", () => {
+  const fx = setupMinimal();
+  try {
+    const integrity = join(fx.agentDir, "session-integrity");
+    const owners = join(integrity, "owners");
+    const claims = join(integrity, "claims");
+    const ownerKey = "1".repeat(32);
+    const viewerKey = "2".repeat(32);
+    const deadKey = "3".repeat(32);
+    const claimKey = "4".repeat(32);
+    const followerKey = "5".repeat(32);
+    const viewerClaimKey = "6".repeat(32);
+    const base = { pid: fx.alivePid, sessionFile: fx.sessionPath, cwd: fx.oldCwd };
+    writeJsonFile(join(owners, `${ownerKey}.owner.json`), { ...base, mode: "owner" });
+    writeJsonFile(join(owners, `${viewerKey}.owner.json`), { ...base, mode: "viewer" });
+    writeJsonFile(join(owners, `${deadKey}.owner.json`), { pid: fx.deadPid, sessionFile: fx.sessionPath, cwd: fx.oldCwd, mode: "owner" });
+    writeJsonFile(join(owners, `${ownerKey}.lock`, "holder.json"), { ...base, mode: "owner" });
+    writeText(
+      join(owners, "lock-steals.log"),
+      `${JSON.stringify({ ...base, mode: "owner" })}\n`,
+    );
+    writeJsonFile(join(claims, `${claimKey}-${fx.alivePid}.json`), { ...base, mode: "session" });
+    writeJsonFile(join(claims, `${followerKey}-${fx.alivePid}-inst.json`), { ...base, mode: "follower" });
+    writeJsonFile(join(claims, `${viewerClaimKey}-${fx.alivePid}.json`), { ...base, mode: "viewer" });
+
+    const plan = runPlan(fx);
+    const active = plan.liveness.live.filter((l) => l.class === "active-owner-or-claim");
+    const roles = new Set(active.map((l) => l.role));
+    for (const role of ["owner", "viewer", "session", "follower"]) {
+      assert.ok(roles.has(role), `role ${role} still conservatively blocks`);
+    }
+    assert.equal(
+      active.some((l) => String(l.detail).includes("lock-steals.log") || String(l.detail).includes(".lock")),
+      false,
+      "lock dir and lock-steals.log are skipped",
+    );
+    assert.equal(active.some((l) => String(l.detail).includes(String(fx.deadPid))), false, "dead owner ignored");
+
+    const doctor = runDoctor(fx);
+    assert.equal(doctor.integrityPolicy.conservativeBlocking, true);
+    assert.ok(doctor.integrityPolicy.skipped.includes("owners/lock-steals.log"));
+    assert.ok(doctor.integrityPolicy.blocks.join(" ").includes("viewer"));
+    assert.ok(doctor.integrityPolicy.blocks.join(" ").includes("follower"));
+    assert.match(doctor.integrityPolicy.note, /viewer|follower/);
+
+    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+    for (const needle of ["PI_MAILBOX_DIR", "PI_AUTO_AGENT_STATE", "viewer", "follower", "lock-steals.log", "next"]) {
+      assert.ok(readme.includes(needle), `README documents ${needle}`);
+    }
+    const design = readFileSync(join(REPO_ROOT, "docs", "design.md"), "utf8");
+    for (const needle of ["pi-peer-agent/src/state.mjs", "task_members", "next", "PI_MAILBOX_DIR", "PI_AUTO_AGENT_STATE"]) {
+      assert.ok(design.includes(needle), `docs/design.md documents ${needle}`);
+    }
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});

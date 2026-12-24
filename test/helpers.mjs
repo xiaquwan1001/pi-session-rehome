@@ -12,6 +12,8 @@ export function cleanEnv(overrides = {}) {
   for (const key of [
     "PI_CODING_AGENT_DIR",
     "PI_CODING_AGENT_SESSION_DIR",
+    "PI_MAILBOX_DIR",
+    "PI_AUTO_AGENT_STATE",
     "XDG_STATE_HOME",
     "PI_SESSION_REHOME_PROC_DIR",
     "PI_SESSION_REHOME_HUB_DIR",

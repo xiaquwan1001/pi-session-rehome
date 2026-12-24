@@ -22,6 +22,8 @@ test("negative control: tampering a non-header byte is detected by snapshot and 
       mappings,
       options: {
         agentDir: fixture.agentDir,
+        env: {},
+        homeDir: fixture.home,
         procDir: join(root, "no-proc"),
         hubDir: join(root, "no-hub"),
         piWebDir: join(root, "no-web"),
@@ -43,6 +45,8 @@ test("negative control: tampering a non-header byte is detected by snapshot and 
       mappings,
       options: {
         agentDir: fixture.agentDir,
+        env: {},
+        homeDir: fixture.home,
         procDir: join(root, "no-proc"),
         hubDir: join(root, "no-hub"),
         piWebDir: join(root, "no-web"),
@@ -69,6 +73,8 @@ test("negative control: tampering plan item fields fails planChecksum verificati
       mappings,
       options: {
         agentDir: fixture.agentDir,
+        env: {},
+        homeDir: fixture.home,
         procDir: join(root, "no-proc"),
         hubDir: join(root, "no-hub"),
         piWebDir: join(root, "no-web"),
