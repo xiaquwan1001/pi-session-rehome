@@ -101,13 +101,14 @@ automatically recovers unfinished transactions before applying.
   areas; `rollback` only writes under those plus the recorded source paths. Tests always use
   `mkdtemp` fixtures with explicit `--sessions-dir`/`--state-dir`/`--agent-dir` and liveness dirs.
 - `plan` reads pointer files for its liveness panel (`session-integrity/owners|claims`,
-  `mailbox/presence` under the registry root, `state/auto` top-level + `timers|bg|waiting`,
+  `mailbox/presence` under the registry root, `state/auto` top-level + `timers|bg|waiting`
+  (v2 envelope entries included),
   pi-hub `boot-sessions.json`, `~/.pi-web/sessiond-owner.json`, pan-sync lock,
   `/proc/<pid>/{cwd,cmdline}`) but **only reads**. `plan` does **not** exit `5`
   because of live signals (it reports them); pass `--fail-on-live` to opt in to exit `5`.
 - `scan --doctor` prints the resolved `mailbox` root and source (`PI_MAILBOX_DIR` = `env:PI_MAILBOX_DIR`,
   otherwise `~/.pi/agent/mailbox` = `default`), the `autoState` root (`PI_AUTO_AGENT_STATE` >
-  `<agent-dir>/state/auto`), read-only state/auto inventory, and the session-integrity conservative
+  `<agent-dir>/state/auto`, literal without `~` expansion), read-only state/auto inventory, and the session-integrity conservative
   blocking policy.
 - Liveness has declared blind spots: `--no-extensions` sessions (no presence/owner/claim
   pointers), non-local/NFS clients, new pi processes started between plan and apply, and missing
@@ -126,14 +127,26 @@ cross-inclusion F1-F4, 2026-12-24):
   resolved root and its source (`env:PI_MAILBOX_DIR` or `default`). Tests use a fake `HOME` or
   `PI_MAILBOX_DIR` so they never read the real `~/.pi/agent`.
 - **state/auto (F2):** root is `PI_AUTO_AGENT_STATE` (non-empty) > `<agent-dir>/state/auto`.
-  Preflight scans top-level `session-<pid>.json` plus `timers/*.json`, `bg/*.json` and
-  `waiting/*.json`; a live pid matching a planned session (sessionId/cwd/sessionFile) is a
-  blocking `live-auto` signal. The complete state/auto surface also contains
-  `next/sha256(cwd).slice(0,8).json`, `takeover/`, `audit.log`, `boot-consumed/` and
-  `boot-done/`. `audit.log`, `boot-consumed/` and `boot-done/` are **inventory-only in doctor**
-  (contents are never scanned); `next/` markers are cwd-hash keyed and are **not rewritten** by
-  rehome, so after a cwd move they become orphans. They are reported as a non-blocking advisory
-  (`auto-next-marker-orphan`) in `plan` and `doctor`, never a blocking signal.
+  Matching `pi-auto-core`'s `autoRoot()`, `PI_AUTO_AGENT_STATE` is used literally with **no `~`
+  expansion** (and a relative value resolves against the current process cwd); only the mailbox
+  side (`PI_MAILBOX_DIR`) expands `~`. Preflight scans top-level `session-<pid>.json` plus
+  `timers/*.json`, `bg/*.json` and `waiting/*.json`. Real `timers/<pid>.json` and
+  `bg/<pid>.json` are v2 envelopes `{v,pid,procStart,entries:[{...cwd,sessionId,sessionFile}]}`
+  (and `waiting/<pid>.json` is `{contractVersion:3,pid,procStart,sessionId,entries}`): pid comes
+  from the envelope `record.pid` (procStart checked as before), and matching checks both the
+  envelope itself and every `entries[]` candidate for sessionId/sessionFile/cwd. Legacy flat
+  records still match. A live pid matching a planned session is a blocking `live-auto` signal.
+  The complete state/auto surface also contains `next/sha256(cwd).slice(0,8).json`,
+  `takeover/`, `audit.log`, `boot-consumed/`, `boot-done/`, `heartbeat/`,
+  `timers/*.json.bad`, and `waiting/by-session/<sessionId>.json`. `waiting/by-session/` is the
+  offline cross-process waiting source and is **not scanned by preflight** (it has no pid;
+  only the online `waiting/<pid>.json` projection can indicate a live holder). `audit.log`,
+  `boot-consumed/`, `boot-done/`, `heartbeat/`, `timers/*.json.bad` and `waiting/by-session/`
+  are **inventory-only in doctor** (contents are never scanned; `boot-done` is counted by files,
+  `boot-consumed` by directories, both `files`/`dirs` are reported). `next/` markers are
+  cwd-hash keyed and are **not rewritten** by rehome, so after a cwd move they become orphans.
+  They are reported as a non-blocking advisory (`auto-next-marker-orphan`) in `plan` and
+  `doctor`, never a blocking signal.
 - **session-integrity real layout (F4):** `owners/<key>.owner.json`,
   `owners/<key>.lock/` (critical-section directory), `owners/lock-steals.log`, and claims named
   `<key>-<pid>[-instance].json`. Preflight skips `owners/<key>.lock/` directories and

@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildMigrateFixture, migrateArgs, runCli } from "./helpers.mjs";
 import { computePlanChecksum } from "../lib/plan.mjs";
+import { encodeBucketName } from "../lib/paths.mjs";
 import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
 
 function setup(options = {}) {
@@ -68,6 +69,30 @@ test("P1-1 tampered plan sourcePath/companionDir.to/artifacts targetArtifacts es
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("P2 artifacts: tampered targetBucket+targetArtifacts kept inside sessionsDir => exit 2 zero writes zero deletes", () => {
+  const { root, fx } = setup();
+  try {
+    const { plan } = buildPlanFile(root, fx);
+    const entry = plan.artifactsByBucket.find((e) => e.fullyMigrated);
+    assert.ok(entry, "fullyMigrated artifacts entry");
+    assert.ok(entry.targetBucket && entry.targetBucket !== encodeBucketName(join(root, "not-a-target")), "bucket was a real move target");
+    const tamperedBucket = encodeBucketName(join(root, "not-a-target"));
+    entry.targetBucket = tamperedBucket;
+    entry.targetArtifacts = join(fx.sessionsDir, tamperedBucket, "subagent-artifacts");
+    plan.planChecksum = computePlanChecksum(plan);
+    const planFile = join(root, "tampered-artifacts-bucket-plan.json");
+    writeFileSync(planFile, JSON.stringify(plan));
+    const before = snapshotTree(fx.sessionsDir);
+    const r = cli(fx, ["apply", "--plan", planFile, "--yes", "--ignore-fresh", ...migrateArgs(fx), "--json"]);
+    assert.equal(r.status, 2, r.stderr + r.stdout);
+    assert.match(r.stderr, /unsafe|target bucket/i);
+    assert.deepEqual(diffSnapshots(before, snapshotTree(fx.sessionsDir)), [], "zero writes and zero deletes");
+    assert.equal(existsSync(join(fx.stateDir, "tx")), false, "no tx directory");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

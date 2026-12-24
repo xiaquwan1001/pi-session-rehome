@@ -153,3 +153,23 @@ test("F2 resolveAutoStateDir: PI_AUTO_AGENT_STATE > <agent-dir>/state/auto", () 
   assert.equal(blank.source, "derived:<agent-dir>/state/auto");
   assert.equal(resolveAutoStateDir({ agentDirPath: null, env: {}, homeDir: "/home/u" }), null);
 });
+
+test("F2 resolveAutoStateDir: PI_AUTO_AGENT_STATE is literal (no ~ expansion), relative resolves against process.cwd()", () => {
+  const tilde = resolveAutoStateDir({
+    agentDirPath: "/custom/agent",
+    env: { PI_AUTO_AGENT_STATE: "~/auto" },
+    homeDir: "/home/u",
+  });
+  assert.equal(tilde.path, resolvePath("~/auto", process.cwd(), { expandTilde: false }));
+  assert.equal(tilde.path, join(process.cwd(), "~", "auto"));
+  assert.notEqual(tilde.path, "/home/u/auto");
+  assert.equal(tilde.source, "env:PI_AUTO_AGENT_STATE");
+
+  const relative = resolveAutoStateDir({
+    agentDirPath: "/custom/agent",
+    env: { PI_AUTO_AGENT_STATE: " rel/auto " },
+    homeDir: "/home/u",
+  });
+  assert.equal(relative.path, join(process.cwd(), "rel", "auto"));
+  assert.equal(relative.source, "env:PI_AUTO_AGENT_STATE");
+});

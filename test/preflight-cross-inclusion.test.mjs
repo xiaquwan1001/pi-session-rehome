@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeBucketName } from "../lib/paths.mjs";
 import { runCli, REPO_ROOT } from "./helpers.mjs";
+import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
 
 function ensureDir(p) {
   mkdirSync(p, { recursive: true });
@@ -184,7 +185,10 @@ test("F2 state/auto: audit.log/boot-consumed/boot-done not scanned; next marker 
     const record = { pid: fx.alivePid, cwd: fx.oldCwd, sessionId: "sess-f1" };
     writeText(join(autoDir, "audit.log"), `${JSON.stringify(record)}\n`);
     ensureDir(join(autoDir, "boot-consumed", "home-u-old-app-0c013f8b"));
-    ensureDir(join(autoDir, "boot-done", "home-u-old-app-0c013f8b"));
+    writeText(
+      join(autoDir, "boot-done", "sess-f1-0c013f8b.json"),
+      JSON.stringify({ version: 1, at: "2026-01-01T00:00:00.000Z", cwd: fx.oldCwd, sessionId: "sess-f1" }),
+    );
     const tag = createHash("sha256").update(fx.oldCwd).digest("hex").slice(0, 8);
     const markerPath = join(autoDir, "next", `${tag}.json`);
     const markerText = JSON.stringify({ version: 1, pid: fx.deadPid, sessionId: "sess-f1", cwd: fx.oldCwd, next: "continue" });
@@ -199,7 +203,8 @@ test("F2 state/auto: audit.log/boot-consumed/boot-done not scanned; next marker 
     const doctor = runDoctor(fx);
     assert.equal(doctor.autoState.inventory.auditLog.exists, true);
     assert.equal(doctor.autoState.inventory.bootConsumed.dirs, 1);
-    assert.equal(doctor.autoState.inventory.bootDone.dirs, 1);
+    assert.equal(doctor.autoState.inventory.bootDone.files, 1, "boot-done counts files");
+    assert.equal(doctor.autoState.inventory.bootDone.dirs, 0, "boot-done dirs not misused for files");
     assert.ok(doctor.autoState.inventory.nextMarkers.some((m) => m.file === `${tag}.json` && m.cwd === fx.oldCwd));
     assert.equal(doctor.liveness.live.some((l) => l.class === "live-auto"), false);
     assert.ok(doctor.liveness.advisories.some((a) => a.class === "auto-next-marker-orphan"));
@@ -213,6 +218,191 @@ test("F2 state/auto: audit.log/boot-consumed/boot-done not scanned; next marker 
     assert.equal(applyRun.status, 0, applyRun.stderr + applyRun.stdout);
     assert.equal(JSON.parse(applyRun.stdout).status, "applied");
     assert.equal(readFileSync(markerPath, "utf8"), markerText, "next marker untouched");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("F2 state/auto v2 envelope: live pid entries[0] match blocks plan live-auto and apply exit 5 zero writes", () => {
+  for (const area of ["timers", "bg"]) {
+    const fx = setupMinimal();
+    try {
+      const envelope = {
+        v: 2,
+        pid: fx.alivePid,
+        procStart: null,
+        entries: [
+          {
+            id: `${area}-entry-0`,
+            dueAt: 1767225600000,
+            note: "v2 envelope",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            pid: fx.alivePid,
+            command: "echo hi",
+            cwd: fx.oldCwd,
+            sessionId: "sess-f1",
+            origin: "session",
+          },
+        ],
+      };
+      writeJsonFile(join(fx.agentDir, "state", "auto", area, `${fx.alivePid}.json`), envelope);
+      assert.equal("cwd" in envelope, false, "v2 envelope itself has no cwd");
+      assert.equal("sessionId" in envelope, false, "v2 envelope itself has no sessionId");
+
+      const plan = runPlan(fx);
+      const autoLive = plan.liveness.live.filter((l) => l.class === "live-auto");
+      assert.ok(
+        autoLive.some((l) => l.area === area && l.entry === `${fx.alivePid}.json` && l.pid === fx.alivePid),
+        `${area} v2 entry hit reported as live-auto`,
+      );
+      // The preflight report is live; apply must block before any write/tx.
+      const before = snapshotTree(fx.sessionsDir);
+      const stateDir = join(fx.root, "apply-state");
+      const applyRun = runCli(
+        ["apply", "--yes", "--ignore-fresh", "--json", ...fx.baseArgs, "--state-dir", stateDir, ...fx.mapArgs],
+        { env: { HOME: fx.fakeHome } },
+      );
+      assert.equal(applyRun.status, 5, `${area}: ${applyRun.stderr}${applyRun.stdout}`);
+      assert.match(applyRun.stderr, /live-auto|live activity/);
+      assert.deepEqual(diffSnapshots(before, snapshotTree(fx.sessionsDir)), [], `${area}: zero writes`);
+      assert.equal(existsSync(join(stateDir, "tx")), false, `${area}: no tx created`);
+    } finally {
+      rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("F2 state/auto v2 waiting envelope matches envelope sessionId as live-auto", () => {
+  const fx = setupMinimal();
+  try {
+    writeJsonFile(join(fx.agentDir, "state", "auto", "waiting", `${fx.alivePid}.json`), {
+      contractVersion: 3,
+      pid: fx.alivePid,
+      procStart: null,
+      sessionId: "sess-f1",
+      entries: [{ source: "mailbox", ref: "ref-1", since: "2026-01-01T00:00:00.000Z", deadline: null }],
+    });
+    const plan = runPlan(fx);
+    assert.ok(
+      plan.liveness.live.some((l) => l.class === "live-auto" && l.area === "waiting" && l.sessionId === "sess-f1"),
+      "waiting envelope sessionId hit",
+    );
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("F2 state/auto v2 envelope: non-matching entry does not block; dead pid envelope does not block", () => {
+  // alive pid but entries[0] targets an unrelated session/cwd => no block, apply succeeds
+  {
+    const fx = setupMinimal();
+    try {
+      writeJsonFile(join(fx.agentDir, "state", "auto", "timers", `${fx.alivePid}.json`), {
+        v: 2,
+        pid: fx.alivePid,
+        procStart: null,
+        entries: [
+          {
+            id: "other-session",
+            dueAt: 1767225600000,
+            note: "unrelated",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            cwd: join(fx.root, "unrelated-cwd"),
+            sessionId: "sess-unrelated",
+          },
+        ],
+      });
+      const plan = runPlan(fx);
+      assert.equal(plan.liveness.live.some((l) => l.class === "live-auto"), false, "non-matching entry not hot");
+      const stateDir = join(fx.root, "apply-state");
+      const applyRun = runCli(
+        ["apply", "--yes", "--ignore-fresh", "--json", ...fx.baseArgs, "--state-dir", stateDir, ...fx.mapArgs],
+        { env: { HOME: fx.fakeHome } },
+      );
+      assert.equal(applyRun.status, 0, applyRun.stderr + applyRun.stdout);
+      assert.equal(JSON.parse(applyRun.stdout).status, "applied");
+    } finally {
+      rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+  // dead pid envelope with matching entries => not reported, apply succeeds
+  {
+    const fx = setupMinimal();
+    try {
+      writeJsonFile(join(fx.agentDir, "state", "auto", "bg", `${fx.deadPid}.json`), {
+        v: 2,
+        pid: fx.deadPid,
+        procStart: null,
+        entries: [
+          {
+            id: "dead-bg",
+            pid: fx.deadPid,
+            command: "sleep 1",
+            cwd: fx.oldCwd,
+            log: "x",
+            rcFile: "y",
+            startedAt: "2026-01-01T00:00:00.000Z",
+            sessionId: "sess-f1",
+          },
+        ],
+      });
+      const plan = runPlan(fx);
+      assert.equal(plan.liveness.live.some((l) => l.class === "live-auto"), false, "dead pid ignored");
+      const stateDir = join(fx.root, "apply-state");
+      const applyRun = runCli(
+        ["apply", "--yes", "--ignore-fresh", "--json", ...fx.baseArgs, "--state-dir", stateDir, ...fx.mapArgs],
+        { env: { HOME: fx.fakeHome } },
+      );
+      assert.equal(applyRun.status, 0, applyRun.stderr + applyRun.stdout);
+    } finally {
+      rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("F2 doctor state/auto inventory: boot-done files, waiting/by-session, heartbeat, timers/*.json.bad; by-session not scanned", () => {
+  const fx = setupMinimal();
+  try {
+    const autoDir = join(fx.agentDir, "state", "auto");
+    writeText(join(autoDir, "timers", `${fx.alivePid}.json.bad`), "{not-json\n");
+    writeJsonFile(join(autoDir, "timers", `${fx.alivePid}.json`), {
+      v: 2,
+      pid: fx.alivePid,
+      procStart: null,
+      entries: [],
+    });
+    writeJsonFile(join(autoDir, "waiting", "by-session", "sess-f1.json"), {
+      contractVersion: 3,
+      sessionId: "sess-f1",
+      entries: [{ source: "mailbox", ref: "offline-ref", since: "2026-01-01T00:00:00.000Z", deadline: null }],
+    });
+    writeJsonFile(join(autoDir, "heartbeat", `${fx.alivePid}.json`), { pid: fx.alivePid });
+    writeJsonFile(join(autoDir, "boot-done", "sess-f1-hash.json"), { version: 1, sessionId: "sess-f1", cwd: fx.oldCwd });
+    ensureDir(join(autoDir, "boot-consumed", "home-u-old-app-0c013f8b"));
+
+    const doctor = runDoctor(fx);
+    const inv = doctor.autoState.inventory;
+    assert.equal(inv.timers, 1, "timers counts only *.json");
+    assert.equal(inv.timersBad, 1, "timers/*.json.bad counted separately");
+    assert.equal(inv.waitingBySession, 1, "waiting/by-session files counted");
+    assert.equal(inv.heartbeat.exists, true);
+    assert.equal(inv.heartbeat.files, 1, "heartbeat inventory counted");
+    assert.equal(inv.bootDone.files, 1, "boot-done files counted");
+    assert.equal(inv.bootDone.dirs, 0);
+    assert.equal(inv.bootConsumed.dirs, 1);
+    assert.equal(doctor.liveness.live.some((l) => l.class === "live-auto"), false, "waiting/by-session not scanned (offline no pid)");
+
+    const plan = runPlan(fx);
+    assert.equal(plan.liveness.live.some((l) => l.class === "live-auto"), false, "plan does not treat by-session as live");
+
+    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+    for (const needle of ["waiting/by-session/<sessionId>.json", "heartbeat/", "timers/*.json.bad", "by-session"]) {
+      assert.ok(readme.includes(needle), `README documents ${needle}`);
+    }
+    const design = readFileSync(join(REPO_ROOT, "docs", "design.md"), "utf8");
+    for (const needle of ["waiting/by-session/<sessionId>.json", "heartbeat/", "timers/*.json.bad", "by-session"]) {
+      assert.ok(design.includes(needle), `docs/design.md documents ${needle}`);
+    }
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }

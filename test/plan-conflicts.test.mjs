@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -67,7 +68,8 @@ test("P1-3 old source + target coexist: same content conflicts without mapping/a
     writeTargetFromSource({ fx, targetPath, newCwd: fx.newCwd, sameBody: true });
 
     const planRun = cli(fx, ["plan", "--json", ...migrateArgs(fx), ...mapArgs(fx), "--fresh-window", "0"]);
-    assert.equal(planRun.status, 0, planRun.stderr);
+    assert.equal(planRun.status, 3, planRun.stderr + planRun.stdout);
+    assert.match(planRun.stderr, /old-source-and-target-exist/);
     const plan = JSON.parse(planRun.stdout);
     assert.ok(plan.conflicts.some((c) => c.class === "old-source-and-target-exist"), "explicit same-content conflict");
     const oldItem = plan.items.find((it) => it.sourcePath === fx.parentPath);
@@ -99,7 +101,8 @@ test("P1-3 old source + target coexist with different content: conflict, child n
     writeTargetFromSource({ fx, targetPath, newCwd: fx.newCwd, sameBody: false });
 
     const planRun = cli(fx, ["plan", "--json", ...migrateArgs(fx), ...mapArgs(fx), "--fresh-window", "0"]);
-    assert.equal(planRun.status, 0, planRun.stderr);
+    assert.equal(planRun.status, 3, planRun.stderr + planRun.stdout);
+    assert.match(planRun.stderr, /target-exists-session-id/);
     const plan = JSON.parse(planRun.stdout);
     assert.ok(plan.conflicts.some((c) => c.class === "target-exists-session-id"), "target conflict reported");
     const oldItem = plan.items.find((it) => it.sourcePath === fx.parentPath);
@@ -251,6 +254,29 @@ test("P2-5 two move items sharing targetPath conflict in plan; apply exits 3 zer
     const verifyRun = cli(fx, ["verify", ...migrateArgs(fx), ...args, "--json"]);
     assert.equal(verifyRun.status, 7, verifyRun.stderr + verifyRun.stdout);
     assert.ok(JSON.parse(verifyRun.stdout).failures.some((f) => f.rule === "V3"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P5 plan exit codes: advisory conflicts never promote to exit 3", () => {
+  const { root, fx } = setup(minimal);
+  try {
+    const autoDir = join(fx.agentDir, "state", "auto");
+    const tag = createHash("sha256").update(fx.oldCwd).digest("hex").slice(0, 8);
+    const markerPath = join(autoDir, "next", `${tag}.json`);
+    mkdirSync(dirname(markerPath), { recursive: true });
+    writeFileSync(
+      markerPath,
+      JSON.stringify({ version: 1, pid: 999999, sessionId: "sess-parent", cwd: fx.oldCwd, next: "continue" }),
+    );
+    const planRun = cli(fx, ["plan", "--json", ...migrateArgs(fx), ...mapArgs(fx), "--fresh-window", "0"]);
+    assert.equal(planRun.status, 0, planRun.stderr + planRun.stdout);
+    const plan = JSON.parse(planRun.stdout);
+    const advisory = plan.conflicts.find((c) => c.class === "auto-next-marker-orphan");
+    assert.ok(advisory, "advisory conflict reported");
+    assert.equal(advisory.advisory, true);
+    assert.equal(plan.items.find((it) => it.sourcePath === fx.parentPath).status, "move");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

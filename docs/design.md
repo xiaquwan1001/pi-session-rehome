@@ -34,7 +34,8 @@ Implemented:
   owners/claims (real layout below), mailbox presence (including `sessionFile: null`) under the
   registry root `PI_MAILBOX_DIR` > `~/.pi/agent/mailbox` (F1; default does **not** follow
   `PI_CODING_AGENT_DIR`/`--agent-dir`), state/auto (`PI_AUTO_AGENT_STATE` > `<agentDir>/state/auto`,
-  F2; scans `session-*.json` + `timers/` + `bg/` + `waiting/`), pi-hub boot configs, pi-web
+  F2; scans `session-*.json` + `timers/` + `bg/` + `waiting/` incl. v2 envelope entries; `~` is
+  not expanded on `PI_AUTO_AGENT_STATE`), pi-hub boot configs, pi-web
   sessiond owner, pan-sync lock, freshness window; declared blind spots. `doctor` prints the
   mailbox root/source and a read-only state/auto inventory.
 - `selftest` hidden dev/CI command (temp-dir fixtures only, no network, `--inject-bad` negative
@@ -87,13 +88,24 @@ imported and no plugin was changed.
   `PI_CODING_AGENT_DIR` / `--agent-dir`. Preflight scans `<mailbox>/presence`; doctor reports the
   root and source (`env:PI_MAILBOX_DIR` / `default`). Fixtures use a fake `HOME` or
   `PI_MAILBOX_DIR`; old `<agent-dir>/mailbox` is not the root.
-- **F2 state/auto:** root `PI_AUTO_AGENT_STATE` (non-empty) > `<agentDir>/state/auto`. Scanned:
-  top-level `session-<pid>.json`, `timers/*.json`, `bg/*.json`, `waiting/*.json`; live pid with
-  matching sessionId/cwd/sessionFile blocks. Full surface: `next/sha256(cwd).slice(0,8).json`,
-  `takeover/`, `audit.log`, `boot-consumed/`, `boot-done/`. `audit.log`/`boot-consumed/`/
-  `boot-done/` are inventory-only in doctor (contents never scanned); `next/` markers are
-  cwd-hash keyed and are not rewritten by rehome, so migration leaves them orphaned. They are
-  reported as non-blocking advisory `auto-next-marker-orphan` in plan/doctor, never blocking.
+- **F2 state/auto:** root `PI_AUTO_AGENT_STATE` (non-empty) > `<agentDir>/state/auto`.
+  `PI_AUTO_AGENT_STATE` is literal, matching `pi-auto-core` `autoRoot()`: no `~` expansion (a
+  relative value resolves against process cwd); only `PI_MAILBOX_DIR` expands `~`. Scanned:
+  top-level `session-<pid>.json`, `timers/*.json`, `bg/*.json`, `waiting/*.json`. Real v2
+  envelopes `{v,pid,procStart,entries:[{...cwd,sessionId,sessionFile}]}` (timers/bg) and
+  `{contractVersion:3,pid,procStart,sessionId,entries}` (waiting/<pid>.json) are matched on the
+  envelope plus every `entries[]` candidate; pid comes from `record.pid`, procStart check
+  unchanged, legacy flat records still work. Live pid with matching sessionId/cwd/sessionFile
+  blocks. Full surface: `next/sha256(cwd).slice(0,8).json`, `takeover/`, `audit.log`,
+  `boot-consumed/`, `boot-done/`, `heartbeat/`, `timers/*.json.bad`,
+  `waiting/by-session/<sessionId>.json`. `waiting/by-session/` is the offline waiting source and
+  is not scanned by preflight (no pid; only the online `waiting/<pid>.json` projection can
+  signal a live holder). `audit.log`/`boot-consumed/`/`boot-done/`/`heartbeat/`/
+  `timers/*.json.bad`/`waiting/by-session/` are inventory-only in doctor (contents never
+  scanned; `boot-done` counts files, `boot-consumed` counts directories, both `files` and `dirs`
+  are reported). `next/` markers are cwd-hash keyed and are not rewritten by rehome, so
+  migration leaves them orphaned. They are reported as non-blocking advisory
+  `auto-next-marker-orphan` in plan/doctor, never blocking.
 - **F3 corrected references:** session-spawn state is written/consumed by
   `pi-peer-agent/src/state.mjs` (old `pi-taskboard/pump.mjs` reference is obsolete/historical);
   taskboard uses `tasks` as primary, while `task_members` remains a historical schema legacy with
