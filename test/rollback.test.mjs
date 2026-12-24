@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -64,11 +65,26 @@ test("rollback clean: restores original bytes, companion, nested, artifacts; def
     const originalTranscript = readFileSync(fx.transcriptPath);
     const originalArtifactMeta = readFileSync(join(fx.artifactsDir, "run-0_worker_meta.json"));
     const originalChild = readFileSync(fx.childPath);
+    const originalTimes = {
+      parent: Date.parse("2020-02-01T00:00:00.000Z"),
+      child: Date.parse("2020-02-02T00:00:00.000Z"),
+      nested: Date.parse("2020-02-03T00:00:00.000Z"),
+      transcript: Date.parse("2020-02-04T00:00:00.000Z"),
+      artifactMeta: Date.parse("2020-02-05T00:00:00.000Z"),
+    };
+    const artifactMetaPath = join(fx.artifactsDir, "run-0_worker_meta.json");
+    utimesSync(fx.parentPath, new Date(originalTimes.parent), new Date(originalTimes.parent));
+    utimesSync(fx.childPath, new Date(originalTimes.child), new Date(originalTimes.child));
+    utimesSync(fx.nestedSessionPath, new Date(originalTimes.nested), new Date(originalTimes.nested));
+    utimesSync(fx.transcriptPath, new Date(originalTimes.transcript), new Date(originalTimes.transcript));
+    utimesSync(artifactMetaPath, new Date(originalTimes.artifactMeta), new Date(originalTimes.artifactMeta));
 
     const applied = applyOnce(fx);
     const after = pathsAfter(fx);
     assert.equal(existsSync(after.targetTop), true);
     assert.equal(existsSync(fx.parentPath), false);
+    assert.equal(Math.round(statSync(after.targetTop).mtimeMs), originalTimes.parent, "apply preserves top mtime");
+    assert.equal(Math.round(statSync(after.targetNested).mtimeMs), originalTimes.nested, "apply preserves nested mtime");
 
     const rb = cli(fx, ["rollback", "--tx", applied.txid, ...migrateArgs(fx), "--json"]);
     assert.equal(rb.status, 0, rb.stderr + rb.stdout);
@@ -89,6 +105,11 @@ test("rollback clean: restores original bytes, companion, nested, artifacts; def
     assert.equal(existsSync(fx.artifactsDir), true, "artifacts restored");
     assert.equal(existsSync(after.targetArtifacts), false, "target artifacts removed");
     assert.deepEqual(readFileSync(join(fx.artifactsDir, "run-0_worker_meta.json")), originalArtifactMeta);
+    assert.equal(Math.round(statSync(fx.parentPath).mtimeMs), originalTimes.parent, "rollback restores top mtime");
+    assert.equal(Math.round(statSync(fx.childPath).mtimeMs), originalTimes.child, "rollback restores child mtime");
+    assert.equal(Math.round(statSync(fx.nestedSessionPath).mtimeMs), originalTimes.nested, "rollback restores nested mtime");
+    assert.equal(Math.round(statSync(fx.transcriptPath).mtimeMs), originalTimes.transcript, "rollback restores transcript mtime");
+    assert.equal(Math.round(statSync(join(fx.artifactsDir, "run-0_worker_meta.json")).mtimeMs), originalTimes.artifactMeta, "rollback restores artifact mtime");
     assert.equal(existsSync(fx.orphanDir), true, "orphan untouched");
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -104,6 +125,10 @@ test("E1/D4 append-only golden: default refuses untouched; --rollback-policy app
     const pre = analyzeHeaderFileBasic(fx.parentPath);
     assert.equal(pre.lineStart > 0, true, "fixture has leading bytes before header");
     assert.equal(readFileSync(fx.parentPath).subarray(0, fx.parentOriginalBytes.length).equals(fx.parentOriginalBytes), true);
+    const originalParentMtime = Date.parse("2020-03-01T00:00:00.000Z");
+    const originalNestedMtime = Date.parse("2020-03-02T00:00:00.000Z");
+    utimesSync(fx.parentPath, new Date(originalParentMtime), new Date(originalParentMtime));
+    utimesSync(fx.nestedSessionPath, new Date(originalNestedMtime), new Date(originalNestedMtime));
 
     const applied = applyOnce(fx);
     const after = pathsAfter(fx);
@@ -114,6 +139,8 @@ test("E1/D4 append-only golden: default refuses untouched; --rollback-policy app
       "utf8",
     );
     writeFileSync(after.targetTop, Buffer.concat([writtenAfterApply, appended]));
+    const appendedTargetMtimeMs = Math.round(statSync(after.targetTop).mtimeMs);
+    assert.ok(appendedTargetMtimeMs > originalParentMtime + 1000, "append advances target mtime");
     const expected = Buffer.concat([originalParent, appended]);
 
     // default policy refuses (exit 7), lists files, and does not change disk
@@ -154,6 +181,16 @@ test("E1/D4 append-only golden: default refuses untouched; --rollback-policy app
     assert.deepEqual(restored, expected, "original bytes + appended bytes byte-for-byte");
     const restoredInfo = analyzeHeaderFileBasic(fx.parentPath);
     assert.equal(restoredInfo.headerCwd, fx.oldCwd, "old header cwd restored");
+    assert.equal(
+      Math.round(statSync(fx.parentPath).mtimeMs),
+      appendedTargetMtimeMs,
+      "append-only rollback keeps newer/current target mtime (appended content not made older)",
+    );
+    assert.equal(
+      Math.round(statSync(fx.nestedSessionPath).mtimeMs),
+      originalNestedMtime,
+      "clean nested rollback restores original mtime",
+    );
     // nested + companion + artifacts also rolled back
     assert.deepEqual(readFileSync(fx.nestedSessionPath), originalNested);
     assert.equal(existsSync(fx.companionDir), true);

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -153,6 +153,25 @@ test("negative control: check-hardcode fails on injected username/home/IP and pa
     });
     assert.equal(realHomeRun.status, 1, `real home path must fail: ${realHomeRun.stdout}${realHomeRun.stderr}`);
     assert.match(realHomeRun.stdout, /absolute-home-path|local-username-or-home/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("negative control: mtime preservation comparator fails on unpreserved copyFileSync", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-neg-mtime-"));
+  try {
+    const src = join(root, "src.jsonl");
+    const dst = join(root, "dst.jsonl");
+    writeFileSync(src, "{\"type\":\"session\",\"id\":\"x\"}\n");
+    const oldMs = Date.parse("2020-01-02T03:04:05.000Z");
+    utimesSync(src, new Date(oldMs), new Date(oldMs));
+    copyFileSync(src, dst);
+    const actualMs = Math.round(statSync(dst).mtimeMs);
+    assert.notEqual(actualMs, oldMs, "copyFileSync does not preserve source mtime (negative fixture)");
+    assert.throws(() => {
+      assert.equal(Math.round(statSync(dst).mtimeMs), oldMs, "comparator must reject unpreserved mtime");
+    }, /comparator must reject unpreserved mtime/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

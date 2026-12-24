@@ -55,9 +55,12 @@ Implemented:
   re-scan (`/proc` + pointers + freshness) -> tx WAL journal -> top rewrite tmp+fsync+rename ->
   paired companion staging/rename (nested header rewrite, transcript verbatim, cross-FS copy,
   no symlink following) -> bucket-level artifacts staging/rename only when whole bucket migrates
-  -> remove sources -> done. Write-phase failures auto-roll back and exit 6 with tx id.
+  -> remove sources -> done. Every migrated file preserves source `mode`/`mtime`/`atime`
+  (pi-hub derives session `updatedAt` and ordering from file `mtime`; D12). Write-phase failures
+  auto-roll back and exit 6 with tx id.
 - Journal events: `begin`, `stage`, `header-backup` (target `headerByteStart`/`headerByteEnd`,
-  `origHeaderBytes`, `sourceSize`/`writtenSize`/`writtenSha256`/`nonHeaderSha256`), `commit-file`,
+  `origHeaderBytes`, `sourceSize`/`sourceMtimeMs`/`sourceAtimeMs`/`writtenSize`/`writtenSha256`/
+  `nonHeaderSha256`), `commit-file`,
   `stage-companion`, `companion-file-staged`, `commit-companion`, `stage-artifacts`,
   `artifact-file-staged`, `commit-artifacts`, `remove-source*`, `done`. Six-branch `recover`
   decision table with branch audit and torn-journal refusal.
@@ -69,7 +72,9 @@ Implemented:
   `refuse`; `--rollback-policy append` restores the recorded header byte range in place and
   preserves/shifts appended bytes (length = original + N, E1). Covers top-level + nested headers,
   paired companion dirs, and bucket-level artifacts; refuses without touching disk on any
-  non-clean file; writes `partial-rollback`/`rollback-done` journal records. Exit 0/7.
+  non-clean file; writes `partial-rollback`/`rollback-done` journal records. Clean rollback
+  restores original `mtime` from `header-backup.sourceMtimeMs`; append-only rollback keeps the
+  newer target `mtime` so appended content is not made older. Exit 0/7.
 
 Deferred:
 - **Phase 2**: `--backup copy`, `--keep-source`, `--prune-tx`/`--prune-sources`, `recover`

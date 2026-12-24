@@ -12,6 +12,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -161,6 +162,103 @@ test("apply preserves source file mode (0600)", () => {
     assert.equal(r.status, 0, r.stderr);
     const targetPath = join(fx.sessionsDir, fx.newBucket, fx.parentFileName);
     assert.equal(statSync(targetPath).mode & 0o777, 0o600);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("apply preserves source file mtime across top/child/companion/nested/artifacts (hub updatedAt/order unchanged)", () => {
+  const { root, fx } = setup();
+  try {
+    const times = {
+      parent: Date.parse("2020-01-01T00:00:00.000Z"),
+      child: Date.parse("2020-01-02T00:00:00.000Z"),
+      nested: Date.parse("2020-01-03T00:00:00.000Z"),
+      transcript: Date.parse("2020-01-04T00:00:00.000Z"),
+      output: Date.parse("2020-01-05T00:00:00.000Z"),
+      artifactMeta: Date.parse("2020-01-06T00:00:00.000Z"),
+      artifactOutput: Date.parse("2020-01-07T00:00:00.000Z"),
+    };
+    const outputPath = join(fx.companionDir, "run-0", "output.md");
+    const artifactMeta = join(fx.artifactsDir, "run-0_worker_meta.json");
+    const artifactOutput = join(fx.artifactsDir, "run-0_worker_output.md");
+    const oldPaths = {
+      parent: fx.parentPath,
+      child: fx.childPath,
+      nested: fx.nestedSessionPath,
+      transcript: fx.transcriptPath,
+      output: outputPath,
+      artifactMeta,
+      artifactOutput,
+    };
+    for (const [key, path] of Object.entries(oldPaths)) {
+      utimesSync(path, new Date(times[key]), new Date(times[key]));
+    }
+
+    const r = cli(fx, ["apply", "--yes", "--ignore-fresh", ...migrateArgs(fx), ...mapArgs(fx), "--json"]);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const out = JSON.parse(r.stdout);
+    const newStem = "2026-01-01T00-00-00-000Z_sess-parent";
+    const newPaths = {
+      parent: join(fx.sessionsDir, fx.newBucket, fx.parentFileName),
+      child: join(fx.sessionsDir, fx.newBucket, basename(fx.childPath)),
+      nested: join(fx.sessionsDir, fx.newBucket, newStem, "run-0", "session.jsonl"),
+      transcript: join(fx.sessionsDir, fx.newBucket, newStem, "run-0", "subagent-artifacts", "run-0_worker_transcript.jsonl"),
+      output: join(fx.sessionsDir, fx.newBucket, newStem, "run-0", "output.md"),
+      artifactMeta: join(fx.sessionsDir, fx.newBucket, "subagent-artifacts", "run-0_worker_meta.json"),
+      artifactOutput: join(fx.sessionsDir, fx.newBucket, "subagent-artifacts", "run-0_worker_output.md"),
+    };
+    for (const [key, path] of Object.entries(newPaths)) {
+      assert.equal(Math.round(statSync(path).mtimeMs), times[key], `${key} mtime preserved`);
+    }
+    const journal = readFileSync(join(fx.stateDir, "tx", out.txid, "journal.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const backups = journal.filter((e) => e.event === "header-backup");
+    assert.ok(backups.some((e) => e.scope === "top" && e.sourceMtimeMs === times.parent), "top header-backup records sourceMtimeMs");
+    assert.ok(backups.some((e) => e.scope === "nested" && e.sourceMtimeMs === times.nested), "nested header-backup records sourceMtimeMs");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("apply preserves session order by mtime across migration (hub updatedAt descending)", () => {
+  const { root, fx } = setup({
+    includeCompanion: false,
+    includeChild: false,
+    includeArtifacts: false,
+    includeOrphan: false,
+  });
+  try {
+    const extra = [
+      { id: "sess-newer", fileName: "2026-01-01T00-00-02-000Z_sess-newer.jsonl", ms: Date.parse("2020-01-03T00:00:00.000Z") },
+      { id: "sess-middle", fileName: "2026-01-01T00-00-01-000Z_sess-middle.jsonl", ms: Date.parse("2020-01-02T00:00:00.000Z") },
+    ];
+    for (const item of extra) {
+      const path = join(fx.sessionsDir, fx.oldBucket, item.fileName);
+      writeFileSync(
+        path,
+        `${JSON.stringify({ type: "session", version: 3, id: item.id, timestamp: "t", cwd: fx.oldCwd })}\n{"type":"message"}\n`,
+      );
+      utimesSync(path, new Date(item.ms), new Date(item.ms));
+    }
+    const parentMs = Date.parse("2020-01-01T00:00:00.000Z");
+    utimesSync(fx.parentPath, new Date(parentMs), new Date(parentMs));
+    const beforeOrder = [fx.parentPath, ...extra.map((x) => join(fx.sessionsDir, fx.oldBucket, x.fileName))]
+      .map((p) => ({ base: basename(p), ms: Math.round(statSync(p).mtimeMs) }))
+      .sort((a, b) => b.ms - a.ms)
+      .map((x) => x.base);
+
+    const r = cli(fx, ["apply", "--yes", "--ignore-fresh", ...migrateArgs(fx), ...mapArgs(fx), "--json"]);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const newDir = join(fx.sessionsDir, fx.newBucket);
+    const afterOrder = beforeOrder
+      .map((base) => join(newDir, base))
+      .map((p) => ({ base: basename(p), ms: Math.round(statSync(p).mtimeMs) }))
+      .sort((a, b) => b.ms - a.ms)
+      .map((x) => x.base);
+    assert.deepEqual(afterOrder, beforeOrder, "order by mtime unchanged after migration");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
