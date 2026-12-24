@@ -3,8 +3,8 @@
 > 评审者：独立 reviewer（只读）。未修改任何仓库文件、`~/.pi/agent`、`~/agent-utility`；临时脚本只写 `/tmp/scan-*.mjs`。
 > 核对基线：`~/agent-utility/pi-related/pi-upstream` @ `3c8a2cc`（本地源码逐行核对）+ 本机 `~/.pi/agent` 只读扫描（2026-12-23 20:0x 快照）+ `pi-plugins/self/*`、`pi-plugins/external/pi-subagents`、`pi-packages/pi-hub` 源码。
 > 被评审文件：
-> - 设计稿 + 第一轮外部审计：`…/outputs/abee6215-…/research.md`（541 行）
-> - 上游调研 + 第二轮/用户追加/第三轮外部审计：`…/outputs/ad8003a5-…/research.md`（355 行）
+> - 设计稿 + 第一轮外部审计：设计稿与第一轮外部审计（541 行）
+> - 上游调研 + 第二轮/用户追加/第三轮外部审计：上游调研与第二/三轮外部审计（355 行）
 > 文中 `[D]` = 直接证据（源码行号/实盘文件），`[I]` = 我的推断。
 
 ---

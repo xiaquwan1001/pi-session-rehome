@@ -2,7 +2,7 @@
 
 > 调研者：第二个调研子代理（只读）。未修改任何仓库或 `~/.pi/agent` 文件。
 > 时间基准：本机 pi-upstream 快照 commit `3c8a2cc`（注意：本地仓是 **2 个 commit 的浅克隆**，因此无法用 git 历史做长期溯源）。
-> 证据方式：`gh api` 直连 GitHub REST（已登录账号 `xiaquwan1001`）+ 本地 `pi-upstream` 源码/文档 + web 检索官方文档。
+> 证据方式：`gh api` 直连 GitHub REST + 本地 `pi-upstream` 源码/文档 + web 检索官方文档。
 > 校验限制：本子代理没有注册 `source_check` 工具，重要结论改为「直接抓 GitHub API 原文 + 阅读本地源码原文」核验；下文所有「原文引用」均来自 API/源码返回体，未经过二级转述。
 
 ---
