@@ -1,7 +1,7 @@
 {
   "name": "pi-session-rehome",
   "version": "0.1.0",
-  "description": "Offline CLI for migrating pi session ownership after directory rename/move (transactional MVP-1)",
+  "description": "Move pi coding-agent session files and rewrite session cwd metadata after a directory rename or move (offline transactional CLI)",
   "type": "module",
   "bin": {
     "pi-session-rehome": "bin/pi-session-rehome.mjs"

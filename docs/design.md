@@ -1,12 +1,11 @@
 # Design summary (MVP-0 + MVP-1 implementation notes)
 
-Full design archive lives in `docs/design/` (`v3.md` 1015 lines, `v3-report.md`, `v2.md`,
-`v1-draft.md`, `upstream-research.md`, `audit-cross-review.md`, `review.md`; see
-`docs/design/README.md` for original sources and hashes). This file is a short pointer summary,
-not a copy.
+User-facing usage is in `README.md`; this file records implementation decisions for maintainers
+and is included in the npm package. Historical design drafts live in the repository's
+`docs/design/` directory (not published in the npm package).
 
-Baseline checked against: local pi source `pi-upstream@3c8a2cc`
-(`@earendil-works/pi-coding-agent` 1.7.0). CLI runtime imports zero pi packages.
+Baseline checked against pi session format `@earendil-works/pi-coding-agent` 1.7.0. CLI runtime
+imports zero pi packages.
 
 ## MVP-0 (read-only foundation)
 
@@ -86,7 +85,7 @@ Deferred:
 
 ## Audit cross-inclusion F1-F4 (2026-12-24)
 
-Derived from the independent plugin audit (`plugin-audit-20261224`); no plugin dependency is
+Derived from an independent read-only plugin audit; no plugin dependency is
 imported and no plugin was changed.
 
 - **F1 mailbox root:** `resolveMailboxDir({env,homeDir})` = `PI_MAILBOX_DIR` (non-empty) >
