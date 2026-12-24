@@ -6,10 +6,17 @@ Offline CLI that migrates **pi session ownership** after a directory rename or m
 It is **not** a pi plugin: it never starts pi, never loads extensions, never touches the network,
 and never writes `~/.pi/agent` except the migration targets in a future `apply` phase.
 
-Current release: **MVP-0 (read-only)**. Only `scan` and `plan` (plus the hidden dev/CI `selftest`)
-perform work. `apply`, `verify`, `rollback` are honest placeholders that exit `2` and write nothing.
+Current release: **MVP-1**. `scan` and `plan` are read-only; `apply` executes a transactional
+migration (default dry-run; real writes require `--yes` or `--plan <file> --yes`), and `verify` /
+`rollback` complete the loop. The hidden dev/CI `selftest` works only in temp dirs.
 
-## Quick start (read-only, MVP-0)
+> **rollback-window:** 目标文件被 pi 打开后只能 append 或拒绝；需要长期回滚请用 --keep-source 或 --backup copy
+>
+> Default `apply` is `--mode move --backup header`; clean rollback is only possible while the
+> target file has not been opened by pi. See "Rollback window warning" below before running a real
+> migration.
+
+## Quick start (read-only, MVP-1)
 
 ```bash
 # inventory only (no writes anywhere)
@@ -35,10 +42,64 @@ node bin/pi-session-rehome.mjs plan --json --agent-dir /path/to/agent --map mapp
 First-screen help lists exactly five commands: `scan`, `plan`, `apply`, `verify`, `rollback`.
 `scan --doctor` is the doctor alias; `selftest` is dev/CI-only and appears only in `--help --all`.
 
+## Apply / verify / rollback usage (MVP-1)
+
+```bash
+# 1) review a plan (read-only) and save it
+node bin/pi-session-rehome.mjs plan --json --agent-dir /path/to/agent \
+  --from /old/app --to /new/app > /tmp/plan.json
+
+# 2) dry-run apply (default without --yes; writes nothing anywhere)
+node bin/pi-session-rehome.mjs apply --agent-dir /path/to/agent \
+  --from /old/app --to /new/app
+
+# 3) real apply (lock -> recover unfinished tx -> drift check -> re-run liveness preflight ->
+#    journaled writes -> source removal -> done); prints txid
+node bin/pi-session-rehome.mjs apply --yes --ignore-fresh --json \
+  --agent-dir /path/to/agent --state-dir /path/to/state \
+  --from /old/app --to /new/app > /tmp/apply.json
+
+# or execute a reviewed plan file (checksum verified; source drift still rechecked -> exit 5)
+node bin/pi-session-rehome.mjs apply --plan /tmp/plan.json --yes --ignore-fresh
+
+# 4) verify V1-V6 read-only (exit 0 pass / 7 fail)
+node bin/pi-session-rehome.mjs verify --tx <txid> --agent-dir /path/to/agent --state-dir /path/to/state
+node bin/pi-session-rehome.mjs verify --plan /tmp/plan.json --agent-dir /path/to/agent
+node bin/pi-session-rehome.mjs verify --agent-dir /path/to/agent --from /old/app --to /new/app
+
+# 5) rollback (three states: clean / append-only / refuse; default refuses append-only)
+node bin/pi-session-rehome.mjs rollback --tx <txid> --agent-dir /path/to/agent --state-dir /path/to/state
+node bin/pi-session-rehome.mjs rollback --tx <txid> --rollback-policy append \
+  --agent-dir /path/to/agent --state-dir /path/to/state
+```
+
+`apply` options: `--yes/-y`, `--plan <file>`, `--mode move`, `--backup header|none`,
+`--prune-empty-buckets`, `--min-free-bytes <n>`, `--fresh-window <sec>`, `--ignore-fresh`,
+`--allow-bucket-collision`, `--allow-mismatched-dirs`, `--json`, `--quiet`, `--verbose`.
+`--mode copy` is preview-only in `plan`/`verify` (exempts V4 with `copy-mode-duplicate-id`);
+`--keep-source`, `--backup copy`, `--prune-tx`, `--include-stray`, `--include-bad` are Phase 2.
+
+Exit codes: `0` success/nothing-to-do; `2` usage/mapping error; `3` mapping/target conflict (no
+writes); `4` lock held by a live process; `5` apply preflight hit live activity/freshness/drift
+(no writes); `6` write transaction failed (auto-rolled-back or recoverable, tx id reported);
+`7` verify/rollback precondition or rule failure.
+
+Transaction layout: `<state-dir>/tx/<txid>/{meta.json,journal.jsonl,headers/*.orig}`.
+The lock directory is `<state-dir>/lock/<sha256(canonical(sessionsDir)).slice(0,16)>/` and is also
+mirrored in a host-local shared scope so two processes using different `--state-dir` values still
+mutually exclude on the same `sessionsDir` (dead holders are reclaimed into a graveyard and
+audited). Every journal record is appended + fsynced before the filesystem change it describes;
+`recover` follows the six-branch decision table and never guesses on torn journals. `apply`
+automatically recovers unfinished transactions before applying.
+
 ## Read-only honesty boundary
 
-- `scan`, `plan`, `scan --doctor` and `selftest` **never create, modify or delete any file**, and
-  `selftest` works exclusively in `mkdtemp` temp directories (it never reads real `~/.pi/agent`).
+- `scan`, `plan`, `verify`, `scan --doctor` and `selftest` **never create, modify or delete any
+  file**, and `selftest` works exclusively in `mkdtemp` temp directories (it never reads real
+  `~/.pi/agent`). `apply --dry-run` (the default without `--yes`) also writes nothing anywhere.
+- Real `apply` only writes under the chosen `--sessions-dir` targets and `--state-dir` tx/lock
+  areas; `rollback` only writes under those plus the recorded source paths. Tests always use
+  `mkdtemp` fixtures with explicit `--sessions-dir`/`--state-dir`/`--agent-dir` and liveness dirs.
 - `plan` reads pointer files for its liveness panel (`session-integrity/owners|claims`,
   `mailbox/presence`, `state/auto`, pi-hub `boot-sessions.json`, `~/.pi-web/sessiond-owner.json`,
   pan-sync lock, `/proc/<pid>/{cwd,cmdline}`) but **only reads**. `plan` does **not** exit `5`
@@ -69,6 +130,8 @@ First-screen help lists exactly five commands: `scan`, `plan`, `apply`, `verify`
   in MVP-0; Phase 2 will block).
 - Header discovery mirrors pi: skip blank/malformed lines, take the first parseable entry; a valid
   header is `type === "session"` with string `id`; scan limit is 1 MiB (`header-scan-limit`).
+  Difference from upstream: past 1 MiB pi falls back to an unbounded full read, while this tool
+  reports `header-scan-limit` and skips the file instead of reading unboundedly (design §5.2 item 7).
 - Header rewriting (D1) is a JSON token-level scanner: only top-level `cwd`/`parentSession` value
   byte ranges are located. Duplicate keys or escaped key spellings (`\u0063wd`) are reported as
   `header-key-ambiguous` and skipped; missing `cwd` is `missing-header-cwd`. Nested same-name keys,
@@ -121,7 +184,8 @@ both consume disk space (~2x the migrated set). `plan` prints this line on every
 
 ```
 bin/pi-session-rehome.mjs
-lib/         paths, header, mapping, scan, preflight, plan, doctor, selftest, fixtures, snapshot
+lib/         paths, header, mapping, scan, preflight, plan, doctor, apply, verify, rollback,
+             lock, tx, fsutil, selftest, fixtures, snapshot
 test/        node:test suites using mkdtemp fixtures (never real ~/.pi/agent)
 scripts/     check-hardcode.mjs, gate.sh
 docs/design.md

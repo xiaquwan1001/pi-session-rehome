@@ -1,4 +1,4 @@
-# Design summary (MVP-0 implementation notes)
+# Design summary (MVP-0 + MVP-1 implementation notes)
 
 Full design draft v3 lives outside the repo at `/tmp/pi-session-rehome-design-v3.md` (1003 lines).
 Review/closure report: `/tmp/pi-session-rehome-design-v3-report.md`. This file is a short pointer
@@ -7,7 +7,7 @@ summary, not a copy.
 Baseline checked against: local pi source `pi-upstream@3c8a2cc`
 (`@earendil-works/pi-coding-agent` 1.7.0). CLI runtime imports zero pi packages.
 
-## MVP-0 (this release, read-only)
+## MVP-0 (read-only foundation)
 
 Implemented:
 
@@ -35,13 +35,37 @@ Implemented:
   configs, pi-web sessiond owner, pan-sync lock, freshness window; declared blind spots.
 - `selftest` hidden dev/CI command (temp-dir fixtures only, no network, `--inject-bad` negative
   control), `scripts/check-hardcode.mjs`, `scripts/gate.sh`.
-- `apply` / `verify` / `rollback` placeholders: exit 2, write nothing.
+
+## MVP-1 (this release, transactional write path)
+
+Implemented:
+
+- Sessions-scoped lock derived from `sha256(canonical(sessionsDir)).slice(0,16)` under
+  `<state-dir>/lock/<hash>/` plus host-local shared mirror so different `--state-dir` values still
+  exclude on the same sessions tree; dead-holder reclamation with graveyard + audit log.
+- `apply`: default dry-run (zero writes, no state/lock); real writes require `--yes` or
+  `--plan <file> --yes`. Flow: lock -> recover unfinished tx -> plan/checksum -> target conflicts
+  -> source hash/size/mtime drift -> path/symlink safety -> free-space -> mandatory full liveness
+  re-scan (`/proc` + pointers + freshness) -> tx WAL journal -> top rewrite tmp+fsync+rename ->
+  paired companion staging/rename (nested header rewrite, transcript verbatim, cross-FS copy,
+  no symlink following) -> bucket-level artifacts staging/rename only when whole bucket migrates
+  -> remove sources -> done. Write-phase failures auto-roll back and exit 6 with tx id.
+- Journal events: `begin`, `stage`, `header-backup` (target `headerByteStart`/`headerByteEnd`,
+  `origHeaderBytes`, `sourceSize`/`writtenSize`/`writtenSha256`/`nonHeaderSha256`), `commit-file`,
+  `stage-companion`, `companion-file-staged`, `commit-companion`, `stage-artifacts`,
+  `artifact-file-staged`, `commit-artifacts`, `remove-source*`, `done`. Six-branch `recover`
+  decision table with branch audit and torn-journal refusal.
+- `verify` (read-only): V1 target bucket location, V2 header cwd, V3 identity (basename + id),
+  V4 no duplicate sessionId anywhere in sessions tree (copy mode exempt + advisory), V5 target
+  basename <= 255 bytes, V6 companion/nested/artifacts fidelity + orphan not moved; advisories
+  include symlink intermediate layer and parent-ref notes. Exit 0/7.
+- `rollback --tx <id>`: three-state per file (`clean` / `append-only` / `refuse`), default policy
+  `refuse`; `--rollback-policy append` restores the recorded header byte range in place and
+  preserves/shifts appended bytes (length = original + N, E1). Covers top-level + nested headers,
+  paired companion dirs, and bucket-level artifacts; refuses without touching disk on any
+  non-clean file; writes `partial-rollback`/`rollback-done` journal records. Exit 0/7.
 
 Deferred:
-
-- **MVP-1**: transactional `apply` (sessionsDir-derived lock, journal/fsync ordering, companion/
-  artifacts staging + recover table), `verify` V1–V6, `rollback` three-state + byte-range/append
-  shift semantics, paired companion/nested migration execution.
 - **Phase 2**: `--backup copy`, `--keep-source`, `--prune-tx`/`--prune-sources`, `recover`
   command surface, `--concurrency`, `subagent-artifacts` by `parentSessionId`, `--dangling`,
   `--include-stray`, `--include-bad`, full `/proc` completeness, `target-has-project-sessiondir`,

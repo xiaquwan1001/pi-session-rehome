@@ -28,6 +28,9 @@ test("--version and first-screen help: 5 commands only, selftest hidden", () => 
   assert.ok(help.stdout.includes("scan --doctor"), "doctor alias line present");
   assert.ok(!/\bselftest\b/.test(help.stdout), "selftest must not be in first-screen help");
   assert.ok(!help.stdout.includes("--inject-bad"), "dev flag not in first-screen help");
+  assert.ok(help.stdout.includes("--yes"), "apply --yes documented");
+  assert.ok(help.stdout.includes("--rollback-policy"), "rollback policy documented");
+  assert.ok(!help.stdout.includes("not implemented"), "no placeholder wording in MVP-1 help");
 
   const all = runCli(["--help", "--all"]);
   assert.equal(all.status, 0);
@@ -35,16 +38,44 @@ test("--version and first-screen help: 5 commands only, selftest hidden", () => 
   assert.ok(all.stdout.includes("--inject-bad"));
 });
 
-test("apply/verify/rollback are honest exit-2 placeholders and write nothing", () => {
+test("apply defaults to dry-run (no writes); verify/rollback require arguments (exit 2)", () => {
   const { root, fixture, home } = setup();
   try {
     const beforeFixture = snapshotTree(fixture.root);
     const stateDir = join(root, "state-should-not-exist");
-    for (const cmd of ["apply", "verify", "rollback"]) {
-      const r = runCli([cmd, ...isolatedArgs(fixture), "--state-dir", stateDir], { env: { HOME: home } });
-      assert.equal(r.status, 2, `${cmd} exit 2`);
-      assert.match(r.stderr, /not implemented in MVP-0/);
-    }
+
+    const applyDry = runCli(
+      [
+        "apply",
+        ...isolatedArgs(fixture),
+        "--state-dir",
+        stateDir,
+        "--from",
+        fixture.oldApp,
+        "--to",
+        fixture.newApp,
+        "--json",
+      ],
+      { env: { HOME: home } },
+    );
+    assert.equal(applyDry.status, 0, applyDry.stderr);
+    const out = JSON.parse(applyDry.stdout);
+    assert.equal(out.dryRun, true);
+    assert.equal(out.status, "dry-run");
+    assert.equal(out.txid, null);
+
+    const verifyNoArgs = runCli(["verify", ...isolatedArgs(fixture), "--state-dir", stateDir], {
+      env: { HOME: home },
+    });
+    assert.equal(verifyNoArgs.status, 2);
+    assert.match(verifyNoArgs.stderr, /verify requires --tx/);
+
+    const rollbackNoTx = runCli(["rollback", ...isolatedArgs(fixture), "--state-dir", stateDir], {
+      env: { HOME: home },
+    });
+    assert.equal(rollbackNoTx.status, 2);
+    assert.match(rollbackNoTx.stderr, /rollback requires --tx/);
+
     assert.equal(existsSync(stateDir), false, "state dir not created");
     assert.deepEqual(diffSnapshots(beforeFixture, snapshotTree(fixture.root)), []);
     assert.deepEqual(snapshotTree(home), {}, "fake home untouched");
