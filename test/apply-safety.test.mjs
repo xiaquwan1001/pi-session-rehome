@@ -30,12 +30,31 @@ function mapArgs(fx, extra = []) {
 }
 const minimal = { includeCompanion: false, includeChild: false, includeArtifacts: false, includeOrphan: false };
 
-function buildPlanFile(root, fx, name = "plan.json") {
-  const planRun = cli(fx, ["plan", "--json", ...migrateArgs(fx), ...mapArgs(fx), "--fresh-window", "0"]);
+function buildPlanFile(root, fx, name = "plan.json", mapArgsList = mapArgs(fx)) {
+  const planRun = cli(fx, ["plan", "--json", ...migrateArgs(fx), ...mapArgsList, "--fresh-window", "0"]);
   assert.equal(planRun.status, 0, planRun.stderr);
   const planFile = join(root, name);
   writeFileSync(planFile, planRun.stdout);
   return { plan: JSON.parse(planRun.stdout), planFile };
+}
+
+function addSecondSourceMapping(fx) {
+  const oldCwd = join(fx.root, "old-b");
+  const newCwd = join(fx.root, "new-b");
+  const oldBucket = encodeBucketName(oldCwd);
+  const newBucket = encodeBucketName(newCwd);
+  const fileName = "2026-01-01T00-00-03-000Z_sess-b.jsonl";
+  const sessionPath = join(fx.sessionsDir, oldBucket, fileName);
+  mkdirSync(dirname(sessionPath), { recursive: true });
+  writeFileSync(
+    sessionPath,
+    `${JSON.stringify({ type: "session", version: 3, id: "sess-b", timestamp: "t", cwd: oldCwd })}\n{"type":"message","id":"b1"}\n`,
+  );
+  return { oldCwd, newCwd, oldBucket, newBucket, fileName, sessionPath };
+}
+
+function doubleMapArgs(fx, second) {
+  return ["--from", fx.oldCwd, "--to", fx.newCwd, "--from", second.oldCwd, "--to", second.newCwd];
 }
 
 test("P1-1 tampered plan sourcePath/companionDir.to/artifacts targetArtifacts escape sessionsDir => exit 2 zero writes", () => {
@@ -91,6 +110,60 @@ test("P2 artifacts: tampered targetBucket+targetArtifacts kept inside sessionsDi
     assert.match(r.stderr, /unsafe|target bucket/i);
     assert.deepEqual(diffSnapshots(before, snapshotTree(fx.sessionsDir)), [], "zero writes and zero deletes");
     assert.equal(existsSync(join(fx.stateDir, "tx")), false, "no tx directory");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P1-3 double mapping: artifacts target rebound to another mapping's target bucket or a non-target bucket => exit 2 zero writes zero deletes", () => {
+  for (const targetKind of ["other-mapping-target", "non-target"]) {
+    const { root, fx } = setup();
+    try {
+      const second = addSecondSourceMapping(fx);
+      const mapList = doubleMapArgs(fx, second);
+      const { plan } = buildPlanFile(root, fx, "plan.json", mapList);
+      const entry = plan.artifactsByBucket.find((e) => e.fullyMigrated && e.bucket === fx.oldBucket);
+      assert.ok(entry, "oldA fullyMigrated artifacts entry");
+      assert.equal(entry.targetBucket, fx.newBucket, "oldA artifacts target newA");
+      const tamperedBucket =
+        targetKind === "other-mapping-target" ? second.newBucket : encodeBucketName(join(root, "not-a-target"));
+      entry.targetBucket = tamperedBucket;
+      entry.targetArtifacts = join(fx.sessionsDir, tamperedBucket, "subagent-artifacts");
+      plan.planChecksum = computePlanChecksum(plan);
+      const planFile = join(root, `tampered-${targetKind}.json`);
+      writeFileSync(planFile, JSON.stringify(plan));
+      const before = snapshotTree(fx.sessionsDir);
+      const r = cli(fx, ["apply", "--plan", planFile, "--yes", "--ignore-fresh", ...migrateArgs(fx), ...mapList, "--json"]);
+      assert.equal(r.status, 2, `${targetKind}: ${r.stderr}${r.stdout}`);
+      assert.match(r.stderr, /unsafe|target bucket/i, targetKind);
+      assert.deepEqual(diffSnapshots(before, snapshotTree(fx.sessionsDir)), [], `${targetKind}: zero writes and zero deletes`);
+      assert.equal(existsSync(join(fx.stateDir, "tx")), false, `${targetKind}: no tx directory`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("P1-3 double mapping: normal oldA->newA artifacts migration still succeeds", () => {
+  const { root, fx } = setup();
+  try {
+    const second = addSecondSourceMapping(fx);
+    const mapList = doubleMapArgs(fx, second);
+    const { planFile } = buildPlanFile(root, fx, "plan.json", mapList);
+    const r = cli(fx, ["apply", "--plan", planFile, "--yes", "--ignore-fresh", ...migrateArgs(fx), ...mapList, "--json"]);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.equal(
+      existsSync(join(fx.sessionsDir, fx.newBucket, "subagent-artifacts", "run-0_worker_meta.json")),
+      true,
+      "oldA artifacts moved to newA",
+    );
+    assert.equal(existsSync(join(fx.sessionsDir, fx.oldBucket, "subagent-artifacts")), false, "oldA artifacts removed");
+    assert.equal(existsSync(second.sessionPath), false, "oldB session moved");
+    assert.equal(
+      existsSync(join(fx.sessionsDir, second.newBucket, second.fileName)),
+      true,
+      "oldB session landed in newB bucket",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
