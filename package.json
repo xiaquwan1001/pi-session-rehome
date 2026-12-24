@@ -1,6 +1,6 @@
 {
   "name": "pi-session-rehome",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Move pi coding-agent session files and rewrite session cwd metadata after a directory rename or move (offline transactional CLI)",
   "type": "module",
   "bin": {
