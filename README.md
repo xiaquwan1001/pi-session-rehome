@@ -92,6 +92,17 @@ audited). Every journal record is appended + fsynced before the filesystem chang
 `recover` follows the six-branch decision table and never guesses on torn journals. `apply`
 automatically recovers unfinished transactions before applying.
 
+## Timestamp preservation (hub ordering)
+
+`apply` preserves source file `mode` and `mtime` (and `atime`) for every migrated file: top-level
+sessions, nested sessions, companion files and bucket-level `subagent-artifacts`. `pi-hub` derives
+session `updatedAt` from the session file's `mtime` and sorts the list by it descending; resetting
+`mtime` to migration time would make every old session look "edited now" and scramble ordering.
+`header-backup` journal records `sourceMtimeMs`/`sourceAtimeMs` for rollback: clean rollback
+restores the original mtime, while `--rollback-policy append` keeps the newer current target mtime
+so appended conversation content is not made older. Directory mtimes are not part of this
+ordering contract.
+
 ## Read-only honesty boundary
 
 - `scan`, `plan`, `verify`, `scan --doctor` and `selftest` **never create, modify or delete any
@@ -240,7 +251,9 @@ lib/         paths, header, mapping, scan, preflight, plan, doctor, apply, verif
              lock, tx, fsutil, selftest, fixtures, snapshot
 test/        node:test suites using mkdtemp fixtures (never real ~/.pi/agent)
 scripts/     check-hardcode.mjs, gate.sh
-docs/design.md
+docs/design.md, docs/development.md
+docs/design/ design archive (sources/hashes in docs/design/README.md)
+docs/sessions/ archived genesis session transcripts (gzip) + index
 ```
 
 Zero runtime npm dependencies (Node built-ins only), ESM, Node >= 22.19.
@@ -256,10 +269,13 @@ node bin/pi-session-rehome.mjs selftest
 Gate treats any non-zero exit, `FAIL`, `SKIP`, skipped/cancelled/todo tests as red. The negative
 control step runs `selftest --inject-bad`, which must fail; if it ever passes, the gate is red.
 The SKIP self-proof step runs `selftest --inject-skip`, which must emit a real `SKIP` line and
-exit non-zero (SKIP never counts as green).
+exit non-zero (SKIP never counts as green). Contributor workflow, fixture conventions and review
+handoff are documented in `docs/development.md`.
 
 ## Design references
 
 - Design archive (`docs/design/README.md`): `v1-draft.md`, `v2.md`, `v3.md`, `v3-report.md`,
   `review.md`, `upstream-research.md`, `audit-cross-review.md`
 - Local summary and MVP-0 vs MVP-1 scope: `docs/design.md`
+- Development workflow: `docs/development.md`
+- Genesis session archive: `docs/sessions/README.md`
