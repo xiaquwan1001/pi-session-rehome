@@ -1,7 +1,7 @@
 {
   "name": "pi-session-rehome",
   "version": "0.1.0",
-  "description": "Offline CLI for migrating pi session ownership after directory rename/move (read-only MVP-0)",
+  "description": "Offline CLI for migrating pi session ownership after directory rename/move (transactional MVP-1)",
   "type": "module",
   "bin": {
     "pi-session-rehome": "bin/pi-session-rehome.mjs"
@@ -12,11 +12,15 @@
   "files": [
     "bin",
     "lib",
-    "docs",
-    "README.md"
+    "LICENSE",
+    "README.md",
+    "docs/design.md",
+    "docs/development.md"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "check:hardcode": "node scripts/check-hardcode.mjs",
+    "check:pack": "node scripts/check-pack.mjs",
     "selftest": "node bin/pi-session-rehome.mjs selftest",
     "gate": "bash scripts/gate.sh"
   },

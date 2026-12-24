@@ -4,6 +4,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { gzipSync } from "node:zlib";
 import { homedir, userInfo } from "node:os";
 import { buildFixture } from "../lib/selftest-fixtures.mjs";
 import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
@@ -153,6 +154,15 @@ test("negative control: check-hardcode fails on injected username/home/IP and pa
     });
     assert.equal(realHomeRun.status, 1, `real home path must fail: ${realHomeRun.stdout}${realHomeRun.stderr}`);
     assert.match(realHomeRun.stdout, /absolute-home-path|local-username-or-home/);
+
+    // Compressed archives must be decompressed and scanned, not skipped as opaque binaries.
+    const gzBad = join(root, "archive.jsonl.gz");
+    writeFileSync(gzBad, gzipSync(Buffer.from(`cwd=${realHome}/secret\n`)));
+    const gzRun = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "check-hardcode.mjs"), gzBad], {
+      encoding: "utf8",
+    });
+    assert.equal(gzRun.status, 1, `gzip archive with real home path must fail: ${gzRun.stdout}${gzRun.stderr}`);
+    assert.match(gzRun.stdout, /absolute-home-path|local-username-or-home/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -7,12 +7,15 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 const SELF = resolve(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(dirname(SELF), "..");
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".cache"]);
-const BINARY_EXT = /\.(png|jpg|jpeg|gif|webp|ico|pdf|gz|tgz|zip|so|node|wasm)$/i;
+const BINARY_EXT = /\.(png|jpg|jpeg|gif|webp|ico|pdf|tgz|zip|so|node|wasm)$/i;
+// Compressed text (e.g. .gz archives) is decompressed and scanned; otherwise local paths can
+// hide inside archives while the gate reports a false green.
 
 // Use the real OS account identity, not $HOME: tests and CI often point HOME at a temp
 // directory (or a generic name like node/runner) and the gate must not become env-sensitive.
@@ -151,8 +154,10 @@ for (const file of files) {
   if (file === SELF) continue;
   let text;
   try {
-    text = readFileSync(file, "utf8");
+    const raw = readFileSync(file);
+    text = file.endsWith(".gz") ? gunzipSync(raw).toString("utf8") : raw.toString("utf8");
   } catch {
+    console.log(`${relative(process.cwd(), file)}:0: unreadable-or-corrupt (skipped)`);
     continue;
   }
   scanned += 1;

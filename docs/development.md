@@ -36,8 +36,9 @@ lib/
   selftest-fixtures.mjs selftest 使用的合成 fixtures 构造器
 test/                  node:test 测试套件 + helpers.mjs 公共夹具
 scripts/
-  check-hardcode.mjs   零硬编码门禁
-  gate.sh              一次性总门禁（check-hardcode + node --test + selftest + 阴性对照 + SKIP 自证）
+  check-hardcode.mjs   零硬编码门禁（含 .gz 解压扫描）
+  check-pack.mjs       发布包门禁（真实 npm pack 解包、文件白名单 + 解包内容零硬编码）
+  gate.sh              一次性总门禁（check-hardcode + check-pack + node --test + selftest + 阴性对照 + SKIP 自证）
 docs/
   design.md            实现摘要（MVP-0/MVP-1 范围、F1-F4、已知内部取舍）
   design/              设计稿与审计归档（README.md 列出原始来源与 sha256）
@@ -134,18 +135,23 @@ rm -rf "$tmp"
 
 ## 5. 零硬编码门禁
 
-`scripts/check-hardcode.mjs` 以真实 OS 账户身份（非 `$HOME`）扫描全仓文本文件，命中即 exit 1：
+`scripts/check-hardcode.mjs` 以真实 OS 账户身份（非 `$HOME`）扫描全仓文本文件与 `.gz` 解压内容，命中即 exit 1：
 
 - 禁止本机用户名与真实 home 绝对路径；
 - 禁止 IPv4 literal（形如 `a.b.c.d` 的四段数字也可疑，测试里用 `localhost` 占位或假目录替代）；
 - 文档/注释中的路径示例统一用占位符 `<user>`（如 `/home/<user>`、`<tmp>`）或仓库相对路径；
 - 通用账户名（`node`、`user`、`runner`、`ci`、`home` 等）被显式过滤不会误报，但真实本地标识符会被拦。
 
+发布包门禁 `scripts/check-pack.mjs` 会真实执行 `npm pack`，解包后检查文件白名单（禁止 `docs/sessions/`、
+`docs/design/` 与任何 `.gz/.jsonl/.tgz/.zip`）并对解包内容再跑一次 `check-hardcode`；
+因此只有 `package.json` 的 `files` 与真实 tarball 都干净才算通过。
+
 提交前自检：
 
 ```bash
 node scripts/check-hardcode.mjs
 node scripts/check-hardcode.mjs docs/development.md   # 只查单文件
+node scripts/check-pack.mjs                           # 真实 tarball 白名单 + 内容扫描
 # 期望输出：check-hardcode: clean (...)
 ```
 

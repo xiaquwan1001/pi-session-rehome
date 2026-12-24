@@ -16,27 +16,52 @@ migration (default dry-run; real writes require `--yes` or `--plan <file> --yes`
 > target file has not been opened by pi. See "Rollback window warning" below before running a real
 > migration.
 
+## Install
+
+Requires Node.js **>= 22.19** on Linux or macOS. Zero runtime dependencies, no build step.
+
+```bash
+# install globally (provides the `pi-session-rehome` command)
+npm install -g pi-session-rehome
+pi-session-rehome --version
+pi-session-rehome --help
+
+# or run once without installing
+npx pi-session-rehome --help
+```
+
+The examples below assume `pi-session-rehome` is on `PATH`. When running from a checkout without
+installing, use `node bin/pi-session-rehome.mjs` in place of `pi-session-rehome`.
+
+Default locations follow pi itself: `--agent-dir` defaults to `$PI_CODING_AGENT_DIR` or
+`~/.pi/agent`, so the common case needs no path flags:
+
+```bash
+pi-session-rehome scan --by-claimed-cwd
+pi-session-rehome scan --doctor
+```
+
 ## Quick start (read-only, MVP-1)
 
 ```bash
 # inventory only (no writes anywhere)
-node bin/pi-session-rehome.mjs scan --json --sessions-dir /path/to/agent/sessions
+pi-session-rehome scan --json --sessions-dir /path/to/agent/sessions
 
 # report mismatched buckets grouped by claimed cwd (never auto-claims)
-node bin/pi-session-rehome.mjs scan --sessions-dir /path/to/agent/sessions --by-claimed-cwd
+pi-session-rehome scan --sessions-dir /path/to/agent/sessions --by-claimed-cwd
 
 # doctor alias: paths/disk/lock/journal/liveness panel (read-only)
-node bin/pi-session-rehome.mjs scan --doctor --json --agent-dir /path/to/agent
+pi-session-rehome scan --doctor --json --agent-dir /path/to/agent
 
 # plan a mapping (read-only; prints JSON summary + planChecksum)
-node bin/pi-session-rehome.mjs plan --json \
+pi-session-rehome plan --json \
   --agent-dir /path/to/agent \
   --from /old/app --to /new/app
-node bin/pi-session-rehome.mjs plan --print-checksum-input \
+pi-session-rehome plan --print-checksum-input \
   --agent-dir /path/to/agent --from-root /old/root --to-root /new/root
 
 # mapping file (JSON or TSV)
-node bin/pi-session-rehome.mjs plan --json --agent-dir /path/to/agent --map mappings.json
+pi-session-rehome plan --json --agent-dir /path/to/agent --map mappings.json
 ```
 
 First-screen help lists exactly five commands: `scan`, `plan`, `apply`, `verify`, `rollback`.
@@ -46,30 +71,30 @@ First-screen help lists exactly five commands: `scan`, `plan`, `apply`, `verify`
 
 ```bash
 # 1) review a plan (read-only) and save it
-node bin/pi-session-rehome.mjs plan --json --agent-dir /path/to/agent \
+pi-session-rehome plan --json --agent-dir /path/to/agent \
   --from /old/app --to /new/app > /tmp/plan.json
 
 # 2) dry-run apply (default without --yes; writes nothing anywhere)
-node bin/pi-session-rehome.mjs apply --agent-dir /path/to/agent \
+pi-session-rehome apply --agent-dir /path/to/agent \
   --from /old/app --to /new/app
 
 # 3) real apply (lock -> recover unfinished tx -> drift check -> re-run liveness preflight ->
 #    journaled writes -> source removal -> done); prints txid
-node bin/pi-session-rehome.mjs apply --yes --ignore-fresh --json \
+pi-session-rehome apply --yes --ignore-fresh --json \
   --agent-dir /path/to/agent --state-dir /path/to/state \
   --from /old/app --to /new/app > /tmp/apply.json
 
 # or execute a reviewed plan file (checksum verified; source drift still rechecked -> exit 5)
-node bin/pi-session-rehome.mjs apply --plan /tmp/plan.json --yes --ignore-fresh
+pi-session-rehome apply --plan /tmp/plan.json --yes --ignore-fresh
 
 # 4) verify V1-V6 read-only (exit 0 pass / 7 fail)
-node bin/pi-session-rehome.mjs verify --tx <txid> --agent-dir /path/to/agent --state-dir /path/to/state
-node bin/pi-session-rehome.mjs verify --plan /tmp/plan.json --agent-dir /path/to/agent
-node bin/pi-session-rehome.mjs verify --agent-dir /path/to/agent --from /old/app --to /new/app
+pi-session-rehome verify --tx <txid> --agent-dir /path/to/agent --state-dir /path/to/state
+pi-session-rehome verify --plan /tmp/plan.json --agent-dir /path/to/agent
+pi-session-rehome verify --agent-dir /path/to/agent --from /old/app --to /new/app
 
 # 5) rollback (three states: clean / append-only / refuse; default refuses append-only)
-node bin/pi-session-rehome.mjs rollback --tx <txid> --agent-dir /path/to/agent --state-dir /path/to/state
-node bin/pi-session-rehome.mjs rollback --tx <txid> --rollback-policy append \
+pi-session-rehome rollback --tx <txid> --agent-dir /path/to/agent --state-dir /path/to/state
+pi-session-rehome rollback --tx <txid> --rollback-policy append \
   --agent-dir /path/to/agent --state-dir /path/to/state
 ```
 
@@ -250,20 +275,30 @@ bin/pi-session-rehome.mjs
 lib/         paths, header, mapping, scan, preflight, plan, doctor, apply, verify, rollback,
              lock, tx, fsutil, selftest, fixtures, snapshot
 test/        node:test suites using mkdtemp fixtures (never real ~/.pi/agent)
-scripts/     check-hardcode.mjs, gate.sh
+scripts/     check-hardcode.mjs, check-pack.mjs, gate.sh
 docs/design.md, docs/development.md
 docs/design/ design archive (sources/hashes in docs/design/README.md)
-docs/sessions/ archived genesis session transcripts (gzip) + index
 ```
 
-Zero runtime npm dependencies (Node built-ins only), ESM, Node >= 22.19.
+Zero runtime npm dependencies (Node built-ins only), ESM, Node >= 22.19. The published npm
+package contains `bin/`, `lib/`, `LICENSE`, `README.md`, `docs/design.md` and
+`docs/development.md`; local design archives and session transcripts are not published.
+
+## Environment overrides
+
+All defaults work with a standard pi install. These variables override non-default layouts:
+`PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `PI_MAILBOX_DIR`, `PI_AUTO_AGENT_STATE`,
+`XDG_STATE_HOME`, plus `PI_SESSION_REHOME_PROC_DIR`, `PI_SESSION_REHOME_HUB_DIR`,
+`PI_SESSION_REHOME_PI_WEB_DIR`, `PI_SESSION_REHOME_PAN_SYNC_DIR`. Matching CLI flags
+(`--agent-dir`, `--sessions-dir`, `--state-dir`, `--proc-dir`, `--hub-dir`, `--pi-web-dir`,
+`--pan-sync-dir`) take precedence over environment variables.
 
 ## Gate
 
 ```bash
-bash scripts/gate.sh        # check-hardcode + node --test + selftest + negative control
-node --test test/*.test.mjs
-node bin/pi-session-rehome.mjs selftest
+bash scripts/gate.sh        # check-hardcode + check-pack + node --test + selftest + controls
+npm test
+pi-session-rehome selftest
 ```
 
 Gate treats any non-zero exit, `FAIL`, `SKIP`, skipped/cancelled/todo tests as red. The negative
@@ -278,4 +313,3 @@ handoff are documented in `docs/development.md`.
   `review.md`, `upstream-research.md`, `audit-cross-review.md`
 - Local summary and MVP-0 vs MVP-1 scope: `docs/design.md`
 - Development workflow: `docs/development.md`
-- Genesis session archive: `docs/sessions/README.md`

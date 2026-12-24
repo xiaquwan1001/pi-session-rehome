@@ -16,6 +16,12 @@ if ! node scripts/check-hardcode.mjs; then
   fail=1
 fi
 
+step "check-pack (real tarball allowlist + extracted content scan)"
+if ! node scripts/check-pack.mjs; then
+  echo "gate: check-pack FAILED"
+  fail=1
+fi
+
 step "node --test test/*.test.mjs"
 test_out="$tmpdir/test.tap"
 if ! node --test --test-reporter=tap test/*.test.mjs >"$test_out" 2>&1; then
