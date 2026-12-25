@@ -9,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -17,6 +18,7 @@ import { join } from "node:path";
 import { buildMigrateFixture, migrateArgs, runCli } from "./helpers.mjs";
 import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
 import { encodeBucketName } from "../lib/paths.mjs";
+import { analyzeHeaderFileBasic, hashRanges } from "../lib/header.mjs";
 
 function cli(fx, args) {
   return runCli(args, { env: { HOME: fx.home } });
@@ -167,10 +169,10 @@ test("residual flags default off: zero writes, no new plan fields, legacy planCh
   }
 });
 
-test("positive: --repair-id adopts orphan companion verbatim; verify --tx V6 green; idempotent; rollback clean", () => {
+test("positive: --repair-id adopts orphan companion and rewrites nested parentSession/cwd; verify V6 green; idempotent; rollback clean", () => {
   const s = setupMigratedParentWithOrphan();
   try {
-    const { fx, orphanDir, targetOrphan, outputFile, nestedPath, fixedMs, stem } = s;
+    const { fx, orphanDir, targetOrphan, targetParent, outputFile, nestedPath, fixedMs } = s;
     const planReport = planJson(fx, ["--residual"]);
     assert.equal(planReport.status, 0, planReport.stderr + planReport.stdout);
     const reportPlan = JSON.parse(planReport.stdout);
@@ -182,10 +184,14 @@ test("positive: --repair-id adopts orphan companion verbatim; verify --tx V6 gre
     assert.equal(orphanResidual.repairClass, "orphan-companion-adopt");
     assert.equal(orphanResidual.blockedBy, null);
     assert.equal(orphanResidual.candidateTarget, targetOrphan);
-    assert.ok(
-      reportPlan.residuals.some((r) => r.class === "nested-parent-dangling" && r.path === nestedPath),
-      "nested dangling parent reported separately",
+    const nestedResidual = reportPlan.residuals.find(
+      (r) => r.class === "nested-parent-dangling" && r.path === nestedPath,
     );
+    assert.ok(nestedResidual, "nested dangling parent reported separately");
+    assert.equal(nestedResidual.repairable, true, "nested dangling inside adoptable orphan is repairable");
+    assert.equal(nestedResidual.repairClass, "orphan-companion-adopt");
+    assert.equal(nestedResidual.ownerResidualId, orphanResidual.residualId);
+    assert.equal(nestedResidual.candidateTarget, join(targetOrphan, "run-0", "session.jsonl"));
 
     const repairPlanRun = planJson(fx, ["--repair-id", orphanResidual.residualId]);
     assert.equal(repairPlanRun.status, 0, repairPlanRun.stderr + repairPlanRun.stdout);
@@ -201,15 +207,36 @@ test("positive: --repair-id adopts orphan companion verbatim; verify --tx V6 gre
     assert.equal(repair.class, "orphan-companion-adopt");
     assert.equal(repair.sourceDir, orphanDir);
     assert.equal(repair.targetDir, targetOrphan);
+    assert.equal(repair.nestedSessions.length, 1, "repair carries nested rewrite targets");
+    const nestedRepair = repair.nestedSessions[0];
+    assert.equal(nestedRepair.rewriteEligible, true);
+    assert.equal(nestedRepair.cwd.from, fx.oldCwd);
+    assert.equal(nestedRepair.cwd.to, fx.newCwd);
+    assert.equal(nestedRepair.parentSession.from, fx.parentPath);
+    assert.equal(nestedRepair.parentSession.to, targetParent);
+    assert.equal(nestedRepair.parentRef, "parent-moved");
+    assert.ok(nestedRepair.hashes?.nonHeaderSha256, "repair nested carries nonHeaderSha256");
     const orphanConflict = repairPlan.conflicts.find(
       (c) => c.class === "orphan-companion-dir" && c.path === orphanDir,
     );
     assert.equal(orphanConflict.resolvedBy, orphanResidual.residualId, "orphan conflict marked resolvedBy");
 
+    // Selecting the nested-parent-dangling residual id repairs via the owning orphan adopt.
+    const nestedPlanRun = planJson(fx, ["--repair-id", nestedResidual.residualId]);
+    assert.equal(nestedPlanRun.status, 0, nestedPlanRun.stderr + nestedPlanRun.stdout);
+    const nestedPlan = JSON.parse(nestedPlanRun.stdout);
+    assert.equal(nestedPlan.residualRepairs.length, 1, "nested residual selects one owner repair");
+    assert.equal(nestedPlan.residualRepairs[0].residualId, orphanResidual.residualId);
+    assert.equal(nestedPlan.residualRepairs[0].targetDir, targetOrphan);
+
     const planFile = join(s.root, "residual-plan.json");
     writeFileSync(planFile, repairPlanRun.stdout);
     const originalOutput = readFileSync(outputFile);
     const originalNested = readFileSync(nestedPath);
+    const originalNestedBasic = analyzeHeaderFileBasic(nestedPath);
+    const originalNestedNonHeader = hashRanges(nestedPath, [
+      { start: originalNestedBasic.terminatorEnd, end: null },
+    ]);
 
     const apply = cli(fx, [
       "apply",
@@ -225,17 +252,45 @@ test("positive: --repair-id adopts orphan companion verbatim; verify --tx V6 gre
     assert.equal(applyOut.status, "applied");
     assert.equal(applyOut.residualRepairs.length, 1);
     assert.equal(applyOut.residualRepairs[0].residualId, orphanResidual.residualId);
+    assert.equal(applyOut.residualRepairs[0].nestedRewrites.length, 1, "apply reports nested rewrite");
+    assert.equal(applyOut.residualRepairs[0].nestedRewrites[0].relativePath, "run-0/session.jsonl");
     assert.equal(existsSync(orphanDir), false, "old orphan dir removed from source bucket");
     assert.equal(existsSync(targetOrphan), true, "target companion dir created");
     assert.equal(existsSync(s.targetParent), true);
     assert.equal(readFileSync(join(targetOrphan, "run-0", "output.md")).equals(originalOutput), true);
     const targetNested = join(targetOrphan, "run-0", "session.jsonl");
-    assert.deepEqual(readFileSync(targetNested), originalNested, "nested session bytes moved verbatim");
+    const targetNestedBasic = analyzeHeaderFileBasic(targetNested);
+    assert.equal(targetNestedBasic.status, "header");
+    assert.equal(targetNestedBasic.headerCwd, fx.newCwd, "nested cwd rewritten to mapped new cwd");
+    assert.equal(targetNestedBasic.parentSession, targetParent, "nested parentSession rewritten to migrated parent");
+    assert.equal(
+      hashRanges(targetNested, [{ start: targetNestedBasic.terminatorEnd, end: null }]),
+      originalNestedNonHeader,
+      "nested non-header bytes preserved byte-for-byte",
+    );
+    assert.notDeepEqual(readFileSync(targetNested), originalNested, "nested header bytes changed by rewrite");
     const outputStat = statSync(join(targetOrphan, "run-0", "output.md"));
     assert.equal(Math.round(outputStat.mtimeMs), fixedMs, "mtime preserved on adopted companion file");
     assert.equal(outputStat.mode & 0o777, 0o640, "mode preserved on adopted companion file");
     assert.equal(Math.round(statSync(targetNested).mtimeMs), fixedMs, "mtime preserved on nested session");
     assert.equal(statSync(targetNested).mode & 0o777, 0o640, "mode preserved on nested session");
+
+    const journalLines = readFileSync(join(fx.stateDir, "tx", applyOut.txid, "journal.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const nestedBackup = journalLines.find(
+      (ev) => ev.event === "header-backup" && ev.scope === "nested" && ev.relativePath === "run-0/session.jsonl",
+    );
+    assert.ok(nestedBackup, "header-backup scope=nested written before commit-companion");
+    assert.equal(nestedBackup.residualId, orphanResidual.residualId);
+    assert.equal(nestedBackup.sourcePath, nestedPath);
+    assert.equal(nestedBackup.targetPath, targetNested);
+    assert.ok(
+      journalLines.findIndex((ev) => ev.event === "header-backup" && ev.scope === "nested") <
+        journalLines.findIndex((ev) => ev.event === "commit-companion"),
+      "nested header-backup precedes commit-companion",
+    );
 
     const verifyTx = cli(fx, ["verify", "--tx", applyOut.txid, "--json", ...migrateArgs(fx)]);
     assert.equal(verifyTx.status, 0, verifyTx.stderr + verifyTx.stdout);
@@ -258,6 +313,10 @@ test("positive: --repair-id adopts orphan companion verbatim; verify --tx V6 gre
       !secondReport.residuals.some((r) => r.class === "orphan-companion-dir" && r.path === orphanDir),
       "adopted orphan no longer reported",
     );
+    assert.ok(
+      !secondReport.residuals.some((r) => r.class === "nested-parent-dangling" && r.path === targetNested),
+      "rewritten nested session is no longer dangling",
+    );
     const secondRepairRun = planJson(fx, ["--repair-all"]);
     assert.equal(secondRepairRun.status, 0, secondRepairRun.stderr + secondRepairRun.stdout);
     assert.deepEqual(JSON.parse(secondRepairRun.stdout).residualRepairs, [], "second plan has no duplicate repair");
@@ -268,6 +327,13 @@ test("positive: --repair-id adopts orphan companion verbatim; verify --tx V6 gre
     assert.equal(existsSync(orphanDir), true, "orphan dir restored to old bucket");
     assert.equal(existsSync(targetOrphan), false, "target companion dir removed by rollback");
     assert.equal(readFileSync(outputFile).equals(originalOutput), true);
+    assert.equal(readFileSync(nestedPath).equals(originalNested), true, "rollback restores nested original bytes");
+    assert.equal(
+      Math.round(statSync(nestedPath).mtimeMs),
+      fixedMs,
+      "rollback restores nested mtime",
+    );
+    assert.equal(statSync(nestedPath).mode & 0o777, 0o640, "rollback preserves nested mode");
     const restoredStat = statSync(outputFile);
     assert.equal(Math.round(restoredStat.mtimeMs), fixedMs, "rollback preserves mtime");
     assert.equal(restoredStat.mode & 0o777, 0o640, "rollback preserves mode");
@@ -455,6 +521,394 @@ test("stem ambiguity is report-only and never repaired", () => {
     assert.equal(JSON.parse(apply.stdout).status, "nothing-to-do");
     assert.equal(existsSync(orphanDir), true, "ambiguous orphan stays in place");
     assert.deepEqual(diffSnapshots(beforeSessions, snapshotTree(fx.sessionsDir)), [], "zero writes");
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("positive: nested->nested parentSession inside adopted orphan dir is rewritten to target nested path", () => {
+  const s = setupMigratedParentWithOrphan();
+  try {
+    const { fx, orphanDir, targetOrphan } = s;
+    const parentNestedPath = join(orphanDir, "run-0", "parent-nested.jsonl");
+    writeFileSync(
+      parentNestedPath,
+      `${JSON.stringify({ type: "session", version: 3, id: "nested-parent", timestamp: "t", cwd: fx.oldCwd })}\n{"type":"message","id":"np1"}\n`,
+    );
+    const childNestedPath = join(orphanDir, "run-0", "child-nested.jsonl");
+    writeFileSync(
+      childNestedPath,
+      `${JSON.stringify({ type: "session", version: 3, id: "nested-child", timestamp: "t", cwd: fx.oldCwd, parentSession: parentNestedPath })}\n{"type":"message","id":"nc1"}\n`,
+    );
+    const apply = cli(fx, [
+      "apply",
+      "--yes",
+      "--ignore-fresh",
+      "--repair-all",
+      "--json",
+      ...migrateArgs(fx),
+      ...mapArgs(fx),
+    ]);
+    assert.equal(apply.status, 0, apply.stderr + apply.stdout);
+    const out = JSON.parse(apply.stdout);
+    assert.equal(existsSync(orphanDir), false);
+    assert.equal(existsSync(targetOrphan), true);
+    const targetParentNested = join(targetOrphan, "run-0", "parent-nested.jsonl");
+    const targetChildNested = join(targetOrphan, "run-0", "child-nested.jsonl");
+    const parentBasic = analyzeHeaderFileBasic(targetParentNested);
+    assert.equal(parentBasic.headerCwd, fx.newCwd, "nested parent cwd rewritten");
+    assert.equal(parentBasic.parentSession, null);
+    const childBasic = analyzeHeaderFileBasic(targetChildNested);
+    assert.equal(childBasic.headerCwd, fx.newCwd, "nested child cwd rewritten");
+    assert.equal(childBasic.parentSession, targetParentNested, "nested->nested parentSession retargeted");
+    const verify = cli(fx, ["verify", "--tx", out.txid, "--json", ...migrateArgs(fx)]);
+    assert.equal(verify.status, 0, verify.stderr + verify.stdout);
+    assert.deepEqual(JSON.parse(verify.stdout).failures, [], "verify V6 green with nested->nested rewrite");
+  } finally {
+    s.cleanup();
+  }
+});
+
+function runNestedReportOnlyCase(name, mutate, expectedReason) {
+  const s = setupMigratedParentWithOrphan();
+  try {
+    const { fx, orphanDir, targetOrphan, nestedPath } = s;
+    mutate(s);
+    const originalNested = readFileSync(nestedPath);
+    const report = planJson(fx, ["--residual"]);
+    assert.equal(report.status, 0, report.stderr + report.stdout);
+    const reportPlan = JSON.parse(report.stdout);
+    const orphanResidual = reportPlan.residuals.find(
+      (r) => r.class === "orphan-companion-dir" && r.path === orphanDir,
+    );
+    assert.ok(orphanResidual, `${name}: orphan residual reported`);
+    assert.equal(orphanResidual.repairable, true, `${name}: orphan adopt remains eligible`);
+    const nestedResidual = reportPlan.residuals.find(
+      (r) => r.class === "nested-parent-dangling" && r.path === nestedPath,
+    );
+    assert.ok(nestedResidual, `${name}: nested dangling residual reported`);
+    assert.equal(nestedResidual.repairable, false, `${name}: nested rewrite is report-only`);
+    assert.equal(nestedResidual.repairClass, null, `${name}: no repair class for uncertain nested`);
+    assert.equal(nestedResidual.candidateTarget, null, `${name}: no nested candidate target`);
+    assert.match(String(nestedResidual.reportOnlyReason), expectedReason, `${name}: report-only reason`);
+
+    const repairPlanRun = planJson(fx, ["--repair-all"]);
+    assert.equal(repairPlanRun.status, 0, repairPlanRun.stderr + repairPlanRun.stdout);
+    const repairPlan = JSON.parse(repairPlanRun.stdout);
+    assert.equal(repairPlan.residualRepairs.length, 1);
+    const nestedRepair = repairPlan.residualRepairs[0].nestedSessions.find(
+      (n) => n.relativePath === "run-0/session.jsonl",
+    );
+    assert.ok(nestedRepair, `${name}: repair still carries nested entry`);
+    assert.equal(nestedRepair.rewriteEligible, false, `${name}: nested rewrite not eligible`);
+    assert.equal(nestedRepair.cwd.to, nestedRepair.cwd.from, `${name}: cwd to stays from`);
+    assert.equal(nestedRepair.parentSession.to, nestedRepair.parentSession.from, `${name}: parent to stays from`);
+
+    const apply = cli(fx, [
+      "apply",
+      "--yes",
+      "--ignore-fresh",
+      "--repair-all",
+      "--json",
+      ...migrateArgs(fx),
+      ...mapArgs(fx),
+    ]);
+    assert.equal(apply.status, 0, `${name}: ${apply.stderr}${apply.stdout}`);
+    const out = JSON.parse(apply.stdout);
+    assert.equal(out.residualRepairs[0].nestedRewrites.length, 0, `${name}: no nested rewrite applied`);
+    assert.equal(existsSync(orphanDir), false);
+    assert.equal(existsSync(targetOrphan), true);
+    const targetNested = join(targetOrphan, "run-0", "session.jsonl");
+    assert.deepEqual(readFileSync(targetNested), originalNested, `${name}: nested bytes moved verbatim`);
+    const verify = cli(fx, ["verify", "--tx", out.txid, "--json", ...migrateArgs(fx)]);
+    assert.equal(verify.status, 0, `${name}: ${verify.stderr}${verify.stdout}`);
+    assert.deepEqual(JSON.parse(verify.stdout).failures, [], `${name}: verify V6 green on verbatim nested`);
+  } finally {
+    s.cleanup();
+  }
+}
+
+test("negative: nested key-ambiguous header stays report-only and is moved verbatim", () => {
+  runNestedReportOnlyCase(
+    "ambiguous",
+    ({ fx, nestedPath }) => {
+      writeFileSync(
+        nestedPath,
+        `{"type":"session","version":3,"id":"orphan-nested","cwd":"${fx.oldCwd}","cwd":"/other-place","parentSession":"${fx.parentPath}"}\n{"type":"message","id":"n1"}\n`,
+      );
+    },
+    /header-key-ambiguous/,
+  );
+});
+
+test("negative: nested cwd unmapped stays report-only and is moved verbatim", () => {
+  runNestedReportOnlyCase(
+    "cwd-unmapped",
+    (s) => {
+      const { fx, nestedPath } = s;
+      writeFileSync(
+        nestedPath,
+        `${JSON.stringify({
+          type: "session",
+          version: 3,
+          id: "orphan-nested",
+          timestamp: "t",
+          cwd: join(s.root, "unmapped-nested-cwd"),
+          parentSession: fx.parentPath,
+        })}\n{"type":"message","id":"n1"}\n`,
+      );
+    },
+    /cwd-unmapped/,
+  );
+});
+
+test("negative: nested parent target missing stays report-only and is moved verbatim", () => {
+  runNestedReportOnlyCase(
+    "parent-missing",
+    ({ fx, nestedPath }) => {
+      writeFileSync(
+        nestedPath,
+        `${JSON.stringify({
+          type: "session",
+          version: 3,
+          id: "orphan-nested",
+          timestamp: "t",
+          cwd: fx.oldCwd,
+          parentSession: join(fx.sessionsDir, fx.oldBucket, "missing-parent.jsonl"),
+        })}\n{"type":"message","id":"n1"}\n`,
+      );
+    },
+    /parent-target-missing/,
+  );
+});
+
+test("negative: multi-candidate nested parent stem ambiguity stays report-only and is moved verbatim", () => {
+  runNestedReportOnlyCase(
+    "parent-stem-ambiguous",
+    (s) => {
+      const { fx, nestedPath } = s;
+      for (const name of ["dup-a", "dup-b"]) {
+        const cwd = join(s.root, name);
+        const bucket = encodeBucketName(cwd);
+        mkdirSync(join(fx.sessionsDir, bucket), { recursive: true });
+        writeFileSync(
+          join(fx.sessionsDir, bucket, "dup-parent.jsonl"),
+          `${JSON.stringify({ type: "session", version: 3, id: `dup-${name}`, timestamp: "t", cwd })}\n{"type":"message","id":"${name}"}\n`,
+        );
+      }
+      writeFileSync(
+        nestedPath,
+        `${JSON.stringify({
+          type: "session",
+          version: 3,
+          id: "orphan-nested",
+          timestamp: "t",
+          cwd: fx.oldCwd,
+          parentSession: join(fx.sessionsDir, fx.oldBucket, "dup-parent.jsonl"),
+        })}\n{"type":"message","id":"n1"}\n`,
+      );
+    },
+    /parent-stem-ambiguous/,
+  );
+});
+
+test("negative: target bucket encoding collision stays report-only and is moved verbatim", () => {
+  runNestedReportOnlyCase(
+    "bucket-collision",
+    ({ fx, nestedPath }) => {
+      const foreignCwd = join(fx.root, "foreign-collision-app");
+      writeFileSync(
+        join(fx.sessionsDir, fx.newBucket, "foreign-collision.jsonl"),
+        `${JSON.stringify({ type: "session", version: 3, id: "foreign-collision", timestamp: "t", cwd: foreignCwd })}\n{"type":"message","id":"f1"}\n`,
+      );
+      writeFileSync(
+        nestedPath,
+        `${JSON.stringify({
+          type: "session",
+          version: 3,
+          id: "orphan-nested",
+          timestamp: "t",
+          cwd: fx.oldCwd,
+          parentSession: fx.parentPath,
+        })}\n{"type":"message","id":"n1"}\n`,
+      );
+    },
+    /bucket-encoding-collision/,
+  );
+});
+
+test("rollback: nested rewrite append-only refuses by default and --rollback-policy append preserves appended bytes", () => {
+  const s = setupMigratedParentWithOrphan();
+  try {
+    const { fx, orphanDir, targetOrphan, nestedPath, fixedMs } = s;
+    const originalNested = readFileSync(nestedPath);
+    const apply = cli(fx, [
+      "apply",
+      "--yes",
+      "--ignore-fresh",
+      "--repair-all",
+      "--json",
+      ...migrateArgs(fx),
+      ...mapArgs(fx),
+    ]);
+    assert.equal(apply.status, 0, apply.stderr + apply.stdout);
+    const out = JSON.parse(apply.stdout);
+    const targetNested = join(targetOrphan, "run-0", "session.jsonl");
+    const appended = Buffer.from('{"type":"message","id":"appended-1"}\n', "utf8");
+    writeFileSync(targetNested, Buffer.concat([readFileSync(targetNested), appended]));
+    const newerDate = new Date("2020-02-04T05:06:07.000Z");
+    utimesSync(targetNested, newerDate, newerDate);
+
+    const refuse = cli(fx, ["rollback", "--tx", out.txid, "--json", ...migrateArgs(fx)]);
+    assert.equal(refuse.status, 7, refuse.stderr + refuse.stdout);
+    const refuseOut = JSON.parse(refuse.stdout);
+    assert.equal(refuseOut.status, "refused");
+    assert.equal(refuseOut.code, "append-only-needs-policy");
+    assert.equal(existsSync(orphanDir), false, "refused rollback writes nothing");
+    assert.equal(existsSync(targetOrphan), true);
+
+    const append = cli(fx, [
+      "rollback",
+      "--tx",
+      out.txid,
+      "--rollback-policy",
+      "append",
+      "--json",
+      ...migrateArgs(fx),
+    ]);
+    assert.equal(append.status, 0, append.stderr + append.stdout);
+    const appendOut = JSON.parse(append.stdout);
+    assert.equal(appendOut.status, "partial-rollback");
+    assert.equal(appendOut.partial, true);
+    const nestedTask = appendOut.files.find((f) => f.scope === "nested");
+    assert.ok(nestedTask, "nested header task reported in rollback files");
+    assert.equal(nestedTask.state, "append-only");
+    assert.equal(nestedTask.extraBytes, appended.length);
+    assert.equal(existsSync(orphanDir), true);
+    assert.equal(existsSync(targetOrphan), false);
+    const restored = readFileSync(nestedPath);
+    assert.equal(restored.length, originalNested.length + appended.length, "length = original + appended");
+    const origHeaderEnd = originalNested.indexOf(0x0a) + 1;
+    assert.equal(
+      restored.subarray(0, origHeaderEnd).equals(originalNested.subarray(0, origHeaderEnd)),
+      true,
+      "original header line restored",
+    );
+    assert.equal(
+      restored.subarray(restored.length - appended.length).equals(appended),
+      true,
+      "appended bytes preserved",
+    );
+    assert.equal(Math.round(statSync(nestedPath).mtimeMs), Math.round(newerDate.getTime()), "append rollback keeps newer mtime");
+    assert.equal(statSync(nestedPath).mode & 0o777, 0o640, "nested mode preserved");
+    assert.equal(Math.round(statSync(nestedPath).mtimeMs) >= fixedMs, true);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("tampered --plan: mutating nested rewrite targets in a repair plan fails checksum (exit 5) with zero writes", () => {
+  const s = setupMigratedParentWithOrphan();
+  try {
+    const { fx } = s;
+    const planRun = planJson(fx, ["--repair-all"]);
+    assert.equal(planRun.status, 0, planRun.stderr + planRun.stdout);
+    const plan = JSON.parse(planRun.stdout);
+    assert.equal(plan.residualRepairs.length, 1);
+    assert.ok(plan.residualRepairs[0].nestedSessions[0].parentSession.to, "plan carries nested parent target");
+    assert.ok(plan.residualRepairs[0].nestedSessions[0].cwd.to, "plan carries nested cwd target");
+    const beforeSessions = snapshotTree(fx.sessionsDir);
+    const txBefore = readdirSync(join(fx.stateDir, "tx")).sort();
+
+    for (const [label, mutate] of [
+      ["parentSession", (p) => { p.residualRepairs[0].nestedSessions[0].parentSession.to = join(s.root, "evil-parent.jsonl"); }],
+      ["cwd", (p) => { p.residualRepairs[0].nestedSessions[0].cwd.to = join(s.root, "evil-cwd"); }],
+    ]) {
+      const tampered = JSON.parse(planRun.stdout);
+      mutate(tampered);
+      const tamperedFile = join(s.root, `tampered-${label}.json`);
+      writeFileSync(tamperedFile, JSON.stringify(tampered, null, 2));
+      const apply = cli(fx, ["apply", "--plan", tamperedFile, "--yes", "--ignore-fresh", "--json", ...migrateArgs(fx)]);
+      assert.equal(apply.status, 5, `${label}: ${apply.stderr}${apply.stdout}`);
+      assert.match(apply.stderr, /planChecksum mismatch/);
+      assert.deepEqual(diffSnapshots(beforeSessions, snapshotTree(fx.sessionsDir)), [], `${label}: zero writes`);
+      assert.deepEqual(readdirSync(join(fx.stateDir, "tx")).sort(), txBefore, `${label}: no new tx`);
+    }
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("liveness: fake /proc referencing a to-be-rewritten nested session path blocks apply (exit 5, zero writes)", () => {
+  const s = setupMigratedParentWithOrphan();
+  try {
+    const { fx, nestedPath } = s;
+    const fakeProc = join(s.root, "fake-proc");
+    const pid = 515151;
+    mkdirSync(join(fakeProc, String(pid)), { recursive: true });
+    writeFileSync(
+      join(fakeProc, String(pid), "cmdline"),
+      ["node", "pi", "--session", nestedPath].join("\0") + "\0",
+    );
+    const before = snapshotTree(fx.sessionsDir);
+    const txBefore = readdirSync(join(fx.stateDir, "tx")).sort();
+    const apply = cli(fx, [
+      "apply",
+      "--yes",
+      "--ignore-fresh",
+      "--repair-all",
+      "--json",
+      ...migrateArgs(fx),
+      "--proc-dir",
+      fakeProc,
+      ...mapArgs(fx),
+    ]);
+    assert.equal(apply.status, 5, apply.stderr + apply.stdout);
+    assert.match(apply.stderr, new RegExp(`pid=${pid}`));
+    assert.match(apply.stderr, /live activity/);
+    assert.deepEqual(diffSnapshots(before, snapshotTree(fx.sessionsDir)), [], "zero session writes");
+    assert.deepEqual(readdirSync(join(fx.stateDir, "tx")).sort(), txBefore, "no new tx");
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("verify V6 catches a corrupted nested header after residual adopt rewrite", () => {
+  const s = setupMigratedParentWithOrphan();
+  try {
+    const { fx, targetOrphan, targetParent } = s;
+    const apply = cli(fx, [
+      "apply",
+      "--yes",
+      "--ignore-fresh",
+      "--repair-all",
+      "--json",
+      ...migrateArgs(fx),
+      ...mapArgs(fx),
+    ]);
+    assert.equal(apply.status, 0, apply.stderr + apply.stdout);
+    const out = JSON.parse(apply.stdout);
+    const targetNested = join(targetOrphan, "run-0", "session.jsonl");
+    const bytes = readFileSync(targetNested, "utf8");
+    const tail = bytes.slice(bytes.indexOf("\n") + 1);
+    writeFileSync(
+      targetNested,
+      `${JSON.stringify({
+        type: "session",
+        version: 3,
+        id: "orphan-nested",
+        timestamp: "t",
+        cwd: fx.oldCwd,
+        parentSession: targetParent,
+      })}\n${tail}`,
+    );
+    const verify = cli(fx, ["verify", "--tx", out.txid, "--json", ...migrateArgs(fx)]);
+    assert.equal(verify.status, 7, verify.stderr + verify.stdout);
+    const failures = JSON.parse(verify.stdout).failures;
+    assert.ok(
+      failures.some((f) => f.rule === "V6" && /nested header cwd/.test(f.detail)),
+      "V6 reports nested header cwd mismatch",
+    );
   } finally {
     s.cleanup();
   }
