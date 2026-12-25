@@ -37,7 +37,9 @@ Implemented:
   F2; scans `session-*.json` + `timers/` + `bg/` + `waiting/` incl. v2 envelope entries; `~` is
   not expanded on `PI_AUTO_AGENT_STATE`), pi-hub boot configs, pi-web
   sessiond owner, pan-sync lock, freshness window; declared blind spots. `doctor` prints the
-  mailbox root/source and a read-only state/auto inventory.
+  mailbox root/source and a read-only state/auto inventory. Rename follow-up Phase 1 extends
+  matching to both mapping `from` (source) and `to` (target) roots plus planned target session
+  paths; see the rename section below.
 - `selftest` hidden dev/CI command (temp-dir fixtures only, no network, `--inject-bad` negative
   control), `scripts/check-hardcode.mjs`, `scripts/gate.sh`.
 
@@ -153,6 +155,43 @@ imported and no plugin was changed.
   `session|follower-writing|follower|viewer` all block. `viewer`/`follower` are non-writers in the
   plugin but are not relaxed here (false negative cost > false positive cost); README and doctor
   state this policy.
+
+## Rename follow-up Phase 1 (2026-12-25)
+
+The rename-specific decisions below build on the existing move pipeline (no new top-level
+command, default plan/apply output and `planChecksum` unchanged):
+
+- **Target-root liveness.** `collectLiveness` builds `sourceRoots` from `mappings[].from` and
+  `targetRoots` from `mappings[].to`; `/proc` cwd, mailbox presence, state/auto, session-integrity
+  and pi-hub boot refs match either root, and process/session paths also match planned target
+  session paths (`targetSessionPaths`). Live entries carry `scope` (`source`/`target`/`both`, or
+  `session-id`/`process`) and `matchedRoot`, and `detail` tags source/target roots; `liveness.roots.mapped`
+  exposes both root arrays. `plan` still exits 5 only with `--fail-on-live`; `apply` still re-runs
+  preflight and exits 5 before any write when a target-cwd/target-session signal is live.
+- **Target-bucket merge advisory.** When the target bucket already contains sessions whose header
+  `cwd` equals the mapped new cwd, `plan` adds a non-blocking advisory conflict
+  `target-bucket-has-new-cwd-sessions` (`advisory: true`, `count`, `examples[]`, deduped per bucket)
+  and apply merges normally. Duplicate `sessionId` in that bucket remains blocking:
+  `target-bucket-duplicate-session-id` is a blocking plan/apply conflict (in
+  `BLOCKING_APPLY_CONFLICTS`), and verify V4 is unchanged. `--allow-bucket-collision` remains only
+  for buckets hosting other cwds (`target-bucket-other-cwd`).
+- **Same-bucket in-place rename stays blocking.** Renames whose old/new cwd encode to the same
+  bucket (e.g. `a-b -> a:b`, where both `-` and `:` encode to `-`, or case-only renames on
+  case-insensitive filesystems) produce `targetPath == sourcePath` and remain blocking
+  `target-equals-source` (plan/apply exit 3, zero writes). Top-level in-place header rewrite is
+  explicitly not implemented in MVP-1; the deferred MVP-b nested boundary rewrite covers only
+  nested headers inside companion/adopted directories, not top-level session files.
+- **Swaps/chains stay exit 3.** `a -> b` with `b -> a` (or `a -> b`, `b -> c`) remains
+  `mapping-chain-ambiguous` (exit 3). Docs give a two-step temporary-path procedure (each run
+  single-hop) instead of adding a one-shot swap operation.
+- **Custom sessionDir remains skip/report-only.** `skip-custom-session-dir` + `custom-session-dir`
+  report conflict are unchanged; header rewrite for custom session dirs remains a Phase 3 opt-in
+  (`--rewrite-custom-session-dir-headers`).
+
+Tests in `test/rename-decisions.test.mjs` use `mkdtemp` fixtures only and cover: forged `/proc`
+plus presence/state-auto/hub-boot pointing at the target cwd (blocking, `scope` source vs target),
+target-bucket merge advisory (non-blocking) and duplicate-id blocking, same-bucket blocking with
+zero writes, swap/chained mapping exit 3, custom sessionDir report-only, and README/design docs.
 
 ## Test classification (E4)
 

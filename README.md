@@ -122,6 +122,39 @@ TSV rows are `from<TAB>to[<TAB>mode]`, with `#` comments and blank lines ignored
 Mappings are validated up front: paths must be absolute, target cannot be `/`, `from` and `to`
 must differ, and overlapping mappings / ambiguous chains are rejected with exit code 3.
 
+### Rename follow-up decisions (Phase 1)
+
+Directory renames use the same mapping/plan/apply pipeline as moves; the rename-specific rules are:
+
+- **Liveness covers both roots.** The liveness panel matches both mapping `from` roots (source) and
+  `to` roots (target): `/proc` process cwd, mailbox presence, state/auto, session-integrity
+  pointers and pi-hub boot configs. Each live hit carries `scope: "source" | "target" | "both"`
+  (plus `matchedRoot` and scope tags in `detail`) so evidence distinguishes a stale process in the
+  old cwd from a live pi already running in the new cwd. Policy is unchanged: `plan` reports live
+  signals and exits 5 only with `--fail-on-live`; `apply` exits 5 before writing.
+- **Target-bucket merge is allowed with an advisory.** If the target bucket already contains
+  sessions whose header cwd is the new cwd, `plan` emits a non-blocking advisory conflict
+  `target-bucket-has-new-cwd-sessions` (`advisory: true`, `count`, `examples[]`) and `apply` may
+  merge into the bucket. A duplicate `sessionId` is still blocking
+  (`target-bucket-duplicate-session-id` in plan/apply, verify V4) and `--allow-bucket-collision`
+  remains the explicit opt-in for buckets that host *other* cwds.
+- **Same-bucket in-place rename stays blocked.** Renames whose old and new cwd encode to the same
+  bucket (for example `/x/a-b` -> `/x/a:b`, where `-` and `:` both encode to `-`) yield
+  `targetPath == sourcePath` and are reported as blocking `target-equals-source` (plan/apply exit
+  3, zero writes). Top-level in-place header rewrite is not supported in MVP-1; the planned nested
+  boundary rewrite (MVP-b) only covers nested headers inside companion/adopted dirs, not top-level
+  session files. Case-only/Unicode-normalization renames behave the same way on case-insensitive
+  filesystems.
+- **Swaps and chained mappings stay rejected.** `a -> b` plus `b -> a` (or `a -> b`, `b -> c`) is
+  `mapping-chain-ambiguous` (exit 3). Break a swap with a temporary intermediate path and two
+  single-hop runs, e.g. for `/x/a` <-> `/x/b`: rename `/x/a` to `/x/tmp-a`, run a mapping
+  `/x/a -> /x/tmp-a`; rename `/x/b` to `/x/a`, run `/x/b -> /x/a`; rename `/x/tmp-a` to `/x/b`,
+  run `/x/tmp-a -> /x/b`. Every run is single-hop and verifiable on its own.
+- **Custom session dirs remain report-only.** `--session-dir` / `PI_CODING_AGENT_SESSION_DIR` /
+  project `.pi/settings.json` `sessionDir` files are still `skip-custom-session-dir` with a
+  `custom-session-dir` report conflict and are never rewritten or moved. Header rewrite for custom
+  session dirs is a Phase 3 opt-in (`--rewrite-custom-session-dir-headers`), not part of Phase 1.
+
 ## Commands
 
 | Command | Writes? | Purpose |
@@ -227,7 +260,11 @@ automatically recovers unfinished transactions before applying.
 
 - **Bucket encoding** copies pi's `getDefaultSessionDirPath` formula exactly:
   `--` + lexically resolved cwd with a single leading separator removed and `/`, `\`, `:` mapped
-  to `-` + `--`. No new encoding is invented; collisions (`/a/b-c` vs `/a-b/c`) are detectable.
+  to `-` + `--`. No new encoding is invented; collisions (`/a/b-c` vs `/a-b/c`) are detectable and
+  same-bucket renames are blocked (`target-equals-source`). A target bucket that already holds
+  sessions for the new cwd is merged with a non-blocking `target-bucket-has-new-cwd-sessions`
+  advisory (`count`/`examples`), while duplicate `sessionId` stays blocking
+  (`target-bucket-duplicate-session-id`, verify V4).
 - **Two normalization families stay separate**: lexical `resolvePath` for cwd/buckets/mappings, and
   realpath (`canonPath`) for `parentSession` tree keys. `plan` warns when a mapped cwd's realpath
   differs from its lexical path (symlinked cwd), without introducing realpath into prefix-boundary
@@ -237,7 +274,8 @@ automatically recovers unfinished transactions before applying.
   Phase 3. See `lib/paths.mjs` comments.
 - **Custom session dirs** (`--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, or a project
   `.pi/settings.json` `sessionDir`) are orthogonal and skipped by default
-  (`skip-custom-session-dir`, report only). `PI_CODING_AGENT_SESSION_DIR` does not replace the
+  (`skip-custom-session-dir`, report only); header rewrite for them is a Phase 3 opt-in
+  (`--rewrite-custom-session-dir-headers`). `PI_CODING_AGENT_SESSION_DIR` does not replace the
   default `<agent-dir>/sessions` bucket root; only an explicit `--sessions-dir` override does. A
   target project's `.pi/settings.json` `sessionDir` is detected as an advisory warning
   (`target-has-project-sessiondir`, non-blocking in MVP-0; Phase 2 will block).
@@ -265,10 +303,11 @@ automatically recovers unfinished transactions before applying.
   `subagent-artifacts` is only counted when the whole bucket migrates; partial buckets report
   `artifact-partial`.
 - **`plan` output** includes `schema: "pi-session-rehome.plan/v2"`, items with
-  `sourceSize/sourceMtimeMs/hashes/moveMapSource`, `liveness{checked,coverage,blindSpots,live}`,
-  `parentRefs`, `mismatchGroups`, `conflicts`, and `planChecksum`. `--residual` additionally adds
-  `residuals[]` (read-only report); repair selection flags add `residualSelection` and
-  `residualRepairs[]`.
+  `sourceSize/sourceMtimeMs/hashes/moveMapSource`, `liveness{checked,coverage,blindSpots,live}`
+  (live entries carry `scope: source|target|both` and `matchedRoot`; `roots.mapped` lists both
+  root sets), `parentRefs`, `mismatchGroups`, `conflicts`, and `planChecksum`. `--residual`
+  additionally adds `residuals[]` (read-only report); repair selection flags add
+  `residualSelection` and `residualRepairs[]`.
 - **`planChecksum` canonical input** is fixed: `{schema, agentDir, sessionsDir, mappings, items}`
   with `{sessionId, sourcePath, targetPath, status, sourceSize, sourceMtimeMs, hashes:{sourceSha256,
   nonHeaderSha256}}`; keys sorted lexically, items sorted by `sourcePath`; `generatedAt`, `warnings`,
@@ -317,10 +356,14 @@ A standard pi install only needs the sessions tree. If the optional pi runtime/p
 below are present on the machine, `plan`/`apply` inspect their runtime pointers read-only to avoid
 migrating a session that is still live; when they are absent they are simply skipped and reported
 in `coverage`/`blindSpots`. This tool does not import any plugin code or rewrite any of these
-files.
+files. Liveness matching covers both mapping roots (from/source and to/target) plus source and
+planned-target session paths; every live entry records `scope` (`source`/`target`/`both`, or
+`session-id`/`process`) and `matchedRoot` for source/target cwd matches.
 
 - **Process scan:** `/proc/<pid>/{cwd,cmdline}` (0-signal liveness check) on Linux; override with
-  `--proc-dir` (default `/proc`; a missing dir is declared as a blind spot).
+  `--proc-dir` (default `/proc`; a missing dir is declared as a blind spot). A process whose cwd
+  is under the target mapping root (already running in the new cwd) is reported as a blocking
+  live signal with `scope: "target"` just like a source-root hit.
 - **Freshness:** session files modified within `--fresh-window <sec>` (default 120) are reported
   and block real `apply` unless `--ignore-fresh`.
 - **Mailbox presence (F1):** root is `PI_MAILBOX_DIR` (non-empty) over
@@ -360,7 +403,9 @@ files.
 - **Other optional services:** pi-hub boot configs (`--hub-dir`, default `~/.config/pi-hub`),
   pi-web sessiond owner (`--pi-web-dir`, default `~/.pi-web`), and pan-sync lock
   (`--pan-sync-dir`, default `~/.local/state/pan-sync`) are scanned read-only and only reported as
-  advisory/liveness signals; they are never rewritten (`--ignore-hub-boot` is Phase 2).
+  advisory/liveness signals; they are never rewritten (`--ignore-hub-boot` is Phase 2). pi-hub
+  boot entries referencing either the source or target mapped cwd are reported with their
+  `scope` (`source`/`target`/`both`).
 - **Other data-plane references (F3):** `state/session-spawn/spawns/<id>.json` (written/consumed
   by `pi-peer-agent/src/state.mjs`) and `state/taskboard` (`tasks` is the live source;
   `task_members` remains a historical legacy with no active callers) are only reported, never
