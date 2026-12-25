@@ -141,10 +141,10 @@ Directory renames use the same mapping/plan/apply pipeline as moves; the rename-
 - **Same-bucket in-place rename stays blocked.** Renames whose old and new cwd encode to the same
   bucket (for example `/x/a-b` -> `/x/a:b`, where `-` and `:` both encode to `-`) yield
   `targetPath == sourcePath` and are reported as blocking `target-equals-source` (plan/apply exit
-  3, zero writes). Top-level in-place header rewrite is not supported in MVP-1; the planned nested
-  boundary rewrite (MVP-b) only covers nested headers inside companion/adopted dirs, not top-level
-  session files. Case-only/Unicode-normalization renames behave the same way on case-insensitive
-  filesystems.
+  3, zero writes). Top-level in-place header rewrite is not supported; the opt-in nested in-place
+  rewrite (MVP-b, `nested-inplace-rewrite`) only rewrites nested session headers whose file
+  location is already stable, never top-level session files. Case-only/Unicode-normalization
+  renames behave the same way on case-insensitive filesystems.
 - **Swaps and chained mappings stay rejected.** `a -> b` plus `b -> a` (or `a -> b`, `b -> c`) is
   `mapping-chain-ambiguous` (exit 3). Break a swap with a temporary intermediate path and two
   single-hop runs, e.g. for `/x/a` <-> `/x/b`: rename `/x/a` to `/x/tmp-a`, run a mapping
@@ -193,35 +193,60 @@ pi-session-rehome apply --yes --ignore-fresh --agent-dir /path/to/agent --state-
   --from /old/app --to /new/app --repair-all
 ```
 
-MVP repair scope is `orphan-companion-adopt`: an orphan companion dir is adoptable only when
-its stem is unique across the whole sessions tree, its parent top-level session is already migrated
-into the target bucket derived from the mappings, and the target companion dir does not exist.
-The whole directory is adopted into the target bucket (`mode`/`mtime` preserved) reusing the
-existing companion staging/journal events, so `verify --tx` (V6) and clean/append `rollback` work
-unchanged. In addition, **nested session headers inside the adopted dir** are rewritten token-level
-(`cwd` and `parentSession`, all other bytes preserved) when they are deterministic: header status
-`header`, no `keyAmbiguous`/`missingHeaderCwd`, nested cwd mapped (or already at target cwd),
-dangling parent resolved to an existing already-migrated parent header in its target bucket
-(`basename` unique tree-wide, source dir matching the mapped old bucket), no target-bucket
-encoding collision, and nested->nested parents inside the same dir retargeted to the adopted path.
-Any ambiguity (multi-candidate stem, target parent missing, ambiguous header, unmapped cwd,
-encoding collision) keeps that nested file verbatim and report-only (`rewriteEligible: false` +
-`reportOnlyReason`). A dangling nested parent inside an adoptable orphan dir is reported as
-`nested-parent-dangling` with `repairable: true`, `repairClass: orphan-companion-adopt` and
-`ownerResidualId` pointing at the owning orphan residual; selecting either residualId (or
-`--repair nested-parent-dangling`) repairs the owning orphan dir once. Nested->nested and nested
-headers are backed up in the journal before `commit-companion` (`header-backup` `scope=nested`,
-with `residualId`), and `verify` V6 checks the rewritten nested `cwd`/`parentSession` and
-`nonHeaderSha256`.
+MVP repair classes are `orphan-companion-adopt` and `nested-inplace-rewrite`:
+
+- **`orphan-companion-adopt`**: an orphan companion dir is adoptable only when its stem is unique
+  across the whole sessions tree, its parent top-level session is already migrated into the target
+  bucket derived from the mappings, and the target companion dir does not exist. The whole
+  directory is adopted into the target bucket (`mode`/`mtime` preserved) reusing the existing
+  companion staging/journal events, so `verify --tx` (V6) and clean/append `rollback` work
+  unchanged. In addition, **nested session headers inside the adopted dir** are rewritten
+  token-level (`cwd` and `parentSession`, all other bytes preserved) when they are deterministic:
+  header status `header`, no `keyAmbiguous`/`missingHeaderCwd`, nested cwd mapped (or already at
+  target cwd), dangling parent resolved to an existing already-migrated parent header in its
+  target bucket (`basename` unique tree-wide, source dir matching the mapped old bucket), no
+  target-bucket encoding collision, and nested->nested parents inside the same dir retargeted to
+  the adopted path. Any ambiguity (multi-candidate stem, target parent missing, ambiguous header,
+  unmapped cwd, encoding collision) keeps that nested file verbatim and report-only
+  (`rewriteEligible: false` + `reportOnlyReason`). A dangling nested parent inside an adoptable
+  orphan dir is reported as `nested-parent-dangling` with `repairable: true`,
+  `repairClass: orphan-companion-adopt` and `ownerResidualId` pointing at the owning orphan
+  residual; selecting either residualId (or `--repair nested-parent-dangling`) repairs the owning
+  orphan dir once. Nested->nested and nested headers are backed up in the journal before
+  `commit-companion` (`header-backup` `scope=nested` with `residualId`), and `verify` V6 checks the
+  rewritten nested `cwd`/`parentSession` and `nonHeaderSha256`.
+- **`nested-inplace-rewrite` (MVP-b)**: a `nested-parent-dangling` residual whose nested file
+  location is already stable (paired companion dir of an already-migrated top-level session, or
+  an orphan dir already in the mapped target bucket) is rewritten **in place** (`target == source`)
+  when its header is deterministic: clean `header`, mapped (or already-at-target) cwd, dangling
+  parent resolved to an existing already-migrated parent header in its target bucket (unique
+  basename tree-wide, source dir matching the mapped old bucket), no bucket encoding collision.
+  `plan` reports the residual with `repairable: true`, `repairClass: nested-inplace-rewrite`,
+  `candidateTarget == path` and a repair with `class: nested-inplace-rewrite`, `sourcePath ==
+  targetPath`, `inplace: true`, `header{cwd,parentSession}`, `nestedSessions[]` (with
+  `sourceSha256`/`nonHeaderSha256`) and `sourceSize`/`sourceMtimeMs`. `apply` verifies
+  `sourceSha256` before writing (drift exits 5), writes the original header into the tx
+  `headers/*.orig` and `header-backup` journal (`inplace: true`, `scope: nested`, always with
+  header bytes even under `--backup none`), writes a same-directory tmp + fsync, records
+  `inplace-stage`/`header-backup`/`inplace-commit`, then renames over the source (token-level
+  `cwd`/`parentSession` rewrite; every other byte, `mode` and `mtime` preserved). `recover`
+  follows the decision table: staged tmp without commit -> delete tmp; committed with target
+  `sha256 == writtenSha256` -> restore the original header byte range (and mtime) from
+  `header-backup`; committed but target still equals the original `sourceSha256` -> delete tmp
+  (rename never happened); any other state -> refuse (`RecoverDecisionError`, exit 6, zero
+  writes). `verify` V6 checks the rewritten header and does not treat the in-place source as a
+  leftover migration dir. `rollback` uses scope `inplace` and the same clean/append/refuse
+  three-state rule: clean restores original header bytes and mtime, `--rollback-policy append`
+  preserves appended bytes (length = original + N) and the newer mtime, any other state refuses
+  with zero writes.
 
 Target companion dir already present is a blocking `target-companion-exists` conflict (exit 3, no
 overwrite); ambiguous stems, unparsable headers, ineligible nested parents/cwds, partial artifacts
 and manifest/nested drift are report-only or blocked (`plan-drift`, exit 5). Risk/loss boundary:
 after adopt the old bucket keeps no copy; nested rewrites are token-level only (other bytes,
-`mode`, `mtime` preserved), original nested header bytes live in the tx journal for clean/append
-rollback, and in-place nested header rewrite outside an adopted companion dir remains deferred
-(MVP-b). Default `plan`/`apply` behavior, output, and `planChecksum` are unchanged when none of
-`--residual`/`--repair*` is used.
+`mode`, `mtime` preserved), original nested header bytes live in the tx journal/headers for
+clean/append rollback and crash recovery. Default `plan`/`apply` behavior, output, and
+`planChecksum` are unchanged when none of `--residual`/`--repair*` is used.
 
 ## Apply / verify / rollback usage (MVP-1)
 
@@ -318,7 +343,8 @@ automatically recovers unfinished transactions before applying.
   whole directory when its stem is unique across the tree, its parent session is already migrated
   into the mapped target bucket, and the target dir does not exist. Deterministic nested
   `parentSession`/`cwd` headers inside the adopted dir are rewritten token-level and backed up as
-  `header-backup` `scope=nested` (see "Optional residual repair" above). Bucket-level
+  `header-backup` `scope=nested` (see "Optional residual repair" above). Stable-location dangling
+  nested headers can instead be rewritten in place via `--repair nested-inplace-rewrite`. Bucket-level
   `subagent-artifacts` is only counted when the whole bucket migrates; partial buckets report
   `artifact-partial`.
 - **`plan` output** includes `schema: "pi-session-rehome.plan/v2"`, items with
@@ -331,11 +357,12 @@ automatically recovers unfinished transactions before applying.
   with `{sessionId, sourcePath, targetPath, status, sourceSize, sourceMtimeMs, hashes:{sourceSha256,
   nonHeaderSha256}}`; keys sorted lexically, items sorted by `sourcePath`; `generatedAt`, `warnings`,
   `summary`, `liveness`, `conflicts` are excluded. Residual selection is folded in only when
-  `residualSelection`/`residualRepairs` are present, including per-repair `companionManifest` and
+  `residualSelection`/`residualRepairs` are present, including per-repair `companionManifest`,
   per-nested `{relativePath, sessionId, cwd, parentSession, parentRef, rewriteEligible, hashes}`
-  rewrite targets, so tampering a repair plan (including a nested target) fails checksum
-  verification; default plan checksums remain backward-compatible. Use `--print-checksum-input` to
-  inspect it.
+  rewrite targets, and (for `inplace` repairs) `inplace`, `sourcePath`/`targetPath`,
+  `sourceSize`/`sourceMtimeMs`, `header{cwd,parentSession}` and repair `hashes`, so tampering a
+  repair plan (including a nested target) fails checksum verification; default plan checksums
+  remain backward-compatible. Use `--print-checksum-input` to inspect it.
 - Exit codes: `0` success; `2` usage/mapping errors; `3` mapping conflicts
   (`overlapping-mappings`, `mapping-chain-ambiguous`); `5` only with `--fail-on-live` (or in MVP-1
   apply). Per-item header conflicts are reported and skipped, not exit 3.
