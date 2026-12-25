@@ -126,14 +126,52 @@ must differ, and overlapping mappings / ambiguous chains are rejected with exit 
 
 | Command | Writes? | Purpose |
 |---|---|---|
-| `scan` | No | Inventory buckets/sessions/companions/artifacts, unparsable files, mismatched buckets, optional `--by-claimed-cwd` grouping, `--doctor` panel. |
-| `plan` | No | Compute a migration plan from mappings: per-item statuses, hashes, parent references, liveness panel, conflicts, `planChecksum`. |
+| `scan` | No | Inventory buckets/sessions/companions/artifacts, unparsable files, mismatched buckets, optional `--by-claimed-cwd` grouping, `--doctor` panel, optional `--residual` read-only residual report. |
+| `plan` | No | Compute a migration plan from mappings: per-item statuses, hashes, parent references, liveness panel, conflicts, `planChecksum`; optional `--residual` adds `residuals[]`, opt-in `--repair*` adds `residualRepairs[]`. |
 | `apply` | Dry-run by default; writes only with `--yes` | Execute a plan transactionally with locking, drift checks, journaled writes, and automatic rollback on write failure. |
 | `verify` | No | Verify a transaction (`--tx <id>`), a saved plan (`--plan <file>`), or mappings (`--from/--to`, etc.) with rules V1-V6. |
 | `rollback` | Writes only to reverse a tx | Roll back a transaction: clean / append-only / refuse based on current target state. |
 
 Use `--json` for machine-readable output (logs go to stderr) and `--quiet`/`--verbose` to adjust
 human output. `--dry-run`/`-n` is the default for `apply`; read-only commands ignore it.
+
+## Optional residual repair (opt-in, off by default)
+
+Residuals are read-only findings that the normal top-level session move path deliberately skips:
+`orphan-companion-dir`, `unparsable-header`, `nested-parent-dangling`, and `artifact-partial`.
+Nothing is written unless you explicitly select a repair and run `apply --yes`.
+
+```bash
+# read-only residual report (scan has no mapping context; pass mapping flags to classify adopt targets)
+pi-session-rehome scan --residual --json --sessions-dir /path/to/agent/sessions
+
+# plan report + opt-in selection (plan still never writes)
+pi-session-rehome plan --json --agent-dir /path/to/agent \
+  --from /old/app --to /new/app --residual
+pi-session-rehome plan --json --agent-dir /path/to/agent \
+  --from /old/app --to /new/app --repair orphan-companion-adopt
+pi-session-rehome plan --json --agent-dir /path/to/agent \
+  --from /old/app --to /new/app --repair-id <residualId>
+pi-session-rehome plan --json --agent-dir /path/to/agent \
+  --from /old/app --to /new/app --repair-all
+
+# real writes still require apply --yes (or a reviewed --plan file --yes)
+pi-session-rehome apply --yes --ignore-fresh --agent-dir /path/to/agent --state-dir /path/to/state \
+  --from /old/app --to /new/app --repair-all
+```
+
+MVP repair scope is only `orphan-companion-adopt`: an orphan companion dir is adoptable only when
+its stem is unique across the whole sessions tree, its parent top-level session is already migrated
+into the target bucket derived from the mappings, and the target companion dir does not exist.
+The whole directory is moved verbatim (no file bytes are rewritten; `mode`/`mtime` preserved) and
+reuses the existing companion staging/journal events, so `verify --tx` (V6) and clean `rollback`
+work unchanged. Target companion dir already present is a blocking `target-companion-exists`
+conflict (exit 3, no overwrite); ambiguous stems, unparsable headers, dangling nested parents,
+partial artifacts and manifest drift are report-only or blocked (`plan-drift`, exit 5). Risk/loss
+boundary: after adopt the old bucket keeps no copy, and `parentSession` links inside nested files
+of the adopted dir are **not** rewritten in MVP (they may remain dangling; rewriting dangling
+nested parents is deferred). Default `plan`/`apply` behavior, output, and `planChecksum` are
+unchanged when none of `--residual`/`--repair*` is used.
 
 ## Apply / verify / rollback usage (MVP-1)
 
@@ -220,15 +258,23 @@ automatically recovers unfinished transactions before applying.
   not copied from the parent. Non-session `.jsonl` (`*_transcript.jsonl`) is counted as
   `transcriptsUntouched` and never parsed or rewritten.
 - **Orphan companion dirs** (no paired top-level `.jsonl`) are **reported only**
-  (`orphan-companion-dir`), never moved. Bucket-level `subagent-artifacts` is only counted when the
-  whole bucket migrates; partial buckets report `artifact-partial`.
+  (`orphan-companion-dir`) and never moved by default. An explicit opt-in residual repair
+  (`--repair orphan-companion-adopt`, `--repair-id <id>`, or `--repair-all`) can adopt one as a
+  whole directory when its stem is unique across the tree, its parent session is already migrated
+  into the mapped target bucket, and the target dir does not exist. Bucket-level
+  `subagent-artifacts` is only counted when the whole bucket migrates; partial buckets report
+  `artifact-partial`.
 - **`plan` output** includes `schema: "pi-session-rehome.plan/v2"`, items with
   `sourceSize/sourceMtimeMs/hashes/moveMapSource`, `liveness{checked,coverage,blindSpots,live}`,
-  `parentRefs`, `mismatchGroups`, `conflicts`, and `planChecksum`.
+  `parentRefs`, `mismatchGroups`, `conflicts`, and `planChecksum`. `--residual` additionally adds
+  `residuals[]` (read-only report); repair selection flags add `residualSelection` and
+  `residualRepairs[]`.
 - **`planChecksum` canonical input** is fixed: `{schema, agentDir, sessionsDir, mappings, items}`
   with `{sessionId, sourcePath, targetPath, status, sourceSize, sourceMtimeMs, hashes:{sourceSha256,
   nonHeaderSha256}}`; keys sorted lexically, items sorted by `sourcePath`; `generatedAt`, `warnings`,
-  `summary`, `liveness`, `conflicts` are excluded. Use `--print-checksum-input` to inspect it.
+  `summary`, `liveness`, `conflicts` are excluded. Residual selection is folded in only when
+  `residualSelection`/`residualRepairs` are present, so default plan checksums remain
+  backward-compatible. Use `--print-checksum-input` to inspect it.
 - Exit codes: `0` success; `2` usage/mapping errors; `3` mapping conflicts
   (`overlapping-mappings`, `mapping-chain-ambiguous`); `5` only with `--fail-on-live` (or in MVP-1
   apply). Per-item header conflicts are reported and skipped, not exit 3.
@@ -356,8 +402,8 @@ All defaults work with a standard pi install. These variables override non-defau
 
 ```
 bin/pi-session-rehome.mjs
-lib/         paths, header, mapping, scan, preflight, plan, doctor, apply, verify, rollback,
-             lock, tx, fsutil, selftest, fixtures, snapshot
+lib/         paths, header, mapping, scan, preflight, plan, residual, doctor, apply, verify,
+             rollback, lock, tx, fsutil, selftest, fixtures, snapshot
 test/        node:test suites using mkdtemp fixtures (never real ~/.pi/agent)
 scripts/     check-hardcode.mjs, check-pack.mjs, gate.sh
 docs/        design.md (implementation summary), development.md (contributor workflow)

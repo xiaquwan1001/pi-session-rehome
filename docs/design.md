@@ -75,11 +75,42 @@ Implemented:
   restores original `mtime` from `header-backup.sourceMtimeMs`; append-only rollback keeps the
   newer target `mtime` so appended content is not made older. Exit 0/7.
 
+## Built-in optional residual repair (MVP, opt-in)
+
+`lib/residual.mjs` is a pure read-only classifier over the scan inventory:
+`classifyResiduals({inventory, mappings, artifactsByBucket})` builds a cross-bucket top-level stem
+index and emits deterministic residual entries (`orphan-companion-dir`, `unparsable-header`,
+`nested-parent-dangling`, `artifact-partial`) with stable `residualId` (`class` + `path` hash),
+`reason`, `candidateTarget`, repairability/risk metadata. No new top-level command is added.
+
+- CLI: `scan --residual` (read-only report), `plan --residual` (`residuals[]`), and repair
+  selection flags `--repair <class>` / `--repair-id <id>` / `--repair-all`. Default flags off keep
+  output and `planChecksum` byte-for-byte compatible; `planChecksumInput` includes
+  `residualSelection`/`residualRepairs` only when present.
+- MVP repair: `orphan-companion-adopt` only. Eligible when the orphan companion dir's stem is
+  unique across the whole tree, its parent top-level session is `already-migrated` in the mapped
+  target bucket, and the target dir does not exist. The whole dir moves verbatim (no byte rewrite,
+  `mode`/`mtime` preserved) in apply Phase 1.5 using existing companion journal events
+  (`stage-companion`/`companion-file-staged`/`commit-companion`/`remove-source-companion`); no new
+  journal event type and no synthetic `move` item. Meta stores `residualRepairs`; repaired orphan
+  conflicts get `resolvedBy` and are excluded from `orphanCompanions`, so verify V6 does not treat
+  the moved dir as a must-stay orphan. `verify` reuses companion manifest checks for repaired dirs,
+  and clean `rollback` moves the dir back to the old bucket via existing `commit-companion`
+  handling.
+- Blocked/report-only in MVP: `target-companion-exists` blocks selection/apply (exit 3, no
+  overwrite); stem ambiguity and unparsable headers are report-only; manifest/parent drift blocks
+  apply (exit 5); `nested-parent-dangling` and `artifact-partial` are report-only (rewriting nested
+  parent links inside adopted dirs or in place is deferred to a later transaction operation).
+
 Deferred:
 - **Phase 2**: `--backup copy`, `--keep-source`, `--prune-tx`/`--prune-sources`, `recover`
   command surface, `--concurrency`, `subagent-artifacts` by `parentSessionId`, `--dangling`,
   `--include-stray`, `--include-bad`, full `/proc` completeness, `target-has-project-sessiondir`,
-  `--rollback-policy append` opt-in, Windows.
+  `--rollback-policy append` opt-in, Windows. Nested parent rewrite inside adopted companion dirs
+  and in-place nested header rewrite (`nested-parent-dangling`) remain deferred.
+- **Residual follow-ups**: `nested-parent-dangling` repair requires a new transaction operation
+  (header rewrite in place/inside adopted dir with append semantics), and `artifact-partial`
+  splitting by `parentSessionId` is deferred.
 - **Phase 3**: optional `/find-old-sessions` extension command, external TUI, custom sessionDir
   header-only opt-in (`--rewrite-custom-session-dir-headers`), docs cross-link with pi-relay.
 
