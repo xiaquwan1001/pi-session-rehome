@@ -51,7 +51,7 @@ docs/
 # 环境检查
 node --version
 
-# 单元/集成测试（node:test，全部走 mkdtemp 夹具）
+# 单元/集成测试（node:test，全部走 mkdtemp 夹具；gate 会递归发现 test/**/*.test.mjs）
 node --test test/*.test.mjs
 
 # 自检（隐藏的 dev/CI 命令，仅临时目录）
@@ -116,6 +116,9 @@ rm -rf "$tmp"
     `cwd` 陷阱、CRLF、末尾无换行）的迁移夹具。
 - 活跃性相关用例必须传隔离的 `--proc-dir/--hub-dir/--pi-web-dir/--pan-sync-dir`（通常指向
   不存在的 `no-*` 目录）与假 HOME，确保不依赖本机运行中的 pi 进程。
+- **门禁发现与零硬编码**：`gate.sh` 用 `find test -name '*.test.mjs'` 递归发现用例（子目录/命名
+  错误不会静默漏跑）；`check-hardcode.mjs` 遇到读不出/损坏（含 `.gz` 解压失败）的文件计为失败，
+  不再静默 skip。新增边界/漏洞修复必须补 `test/regression-edge.test.mjs` 或对应主题的回归用例。
 - **SKIP 不算绿**：`gate.sh` 以 TAP 摘要严格判定——`# pass` 必须 > 0，且 `# fail 0`、
   `# skipped 0`、`# cancelled 0`、`# todo 0`；selftest 输出出现 `SKIP ` 行即视为红。
   空夹具场景必须显式归类为 `SKIP`，不得静默 PASS（见 `lib/selftest.mjs` 的

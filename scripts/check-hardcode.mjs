@@ -150,14 +150,16 @@ if (args.length > 0) {
 
 let violations = 0;
 let scanned = 0;
+let skipped = 0;
 for (const file of files) {
   if (file === SELF) continue;
   let text;
   try {
     const raw = readFileSync(file);
     text = file.endsWith(".gz") ? gunzipSync(raw).toString("utf8") : raw.toString("utf8");
-  } catch {
-    console.log(`${relative(process.cwd(), file)}:0: unreadable-or-corrupt (skipped)`);
+  } catch (error) {
+    skipped += 1;
+    console.log(`${relative(process.cwd(), file)}:0: unreadable-or-corrupt: ${error.message}`);
     continue;
   }
   scanned += 1;
@@ -168,8 +170,10 @@ for (const file of files) {
   }
 }
 
-if (violations > 0) {
-  console.error(`check-hardcode: FAILED (${violations} violation(s) in ${scanned} files)`);
+if (violations > 0 || skipped > 0) {
+  console.error(
+    `check-hardcode: FAILED (${violations} violation(s), ${skipped} unreadable/skipped in ${scanned + skipped} files)`,
+  );
   process.exit(1);
 }
 console.log(`check-hardcode: clean (${scanned} files scanned; ${sensitiveNames.length} local identifier(s) guarded)`);

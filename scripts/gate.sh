@@ -22,9 +22,14 @@ if ! node scripts/check-pack.mjs; then
   fail=1
 fi
 
-step "node --test test/*.test.mjs"
+step "node --test test/**/*.test.mjs"
+mapfile -t test_files < <(find test -type f -name '*.test.mjs' | sort)
+if [ "${#test_files[@]}" -eq 0 ]; then
+  echo "gate: no test files discovered under test/"
+  fail=1
+fi
 test_out="$tmpdir/test.tap"
-if ! node --test --test-reporter=tap test/*.test.mjs >"$test_out" 2>&1; then
+if ! node --test --test-reporter=tap "${test_files[@]}" >"$test_out" 2>&1; then
   echo "gate: node --test FAILED"
   fail=1
 fi

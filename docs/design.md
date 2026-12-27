@@ -24,12 +24,15 @@ Implemented:
 - `scan` inventory + `--by-claimed-cwd` mismatch groups + `scan --doctor` panel (paths, disk, lock
   scope hash, tx journals, integrity pointer counts, liveness, encoding baseline).
 - Mapping sources: `--from/--to` (exact), `--from-root/--to-root` (subtree, boundary aware),
-  `--map` JSON/TSV. Validation: absolute paths, no root target, `from != to`, overlap and
-  chain/cycle rejection (`overlapping-mappings`, `mapping-chain-ambiguous`, exit 3).
+  `--map` JSON/TSV. Validation: absolute paths, no root target, `from != to`, self-containing
+  subtree rejection, overlap and chain/cycle rejection (`overlapping-mappings`,
+  `mapping-chain-ambiguous`, exit 3).
 - `plan` (pure read-only): schema `pi-session-rehome.plan/v2`, items with
   `sourceSize/sourceMtimeMs/hashes/moveMapSource`, `liveness` panel, `parentRefs` four states,
-  `mismatchGroups`, `conflicts`, `planChecksum` canonical input (`--print-checksum-input`),
-  `--fail-on-live` opt-in exit 5. `plan` never exits 5 by default.
+  `mismatchGroups`, `conflicts`, `planChecksum` canonical input (`--print-checksum-input`,
+  covering mode, write targets, companion/nested manifests, blocking conflicts, artifact
+  manifests and target-bucket snapshots), `--fail-on-live` opt-in exit 5. `plan` never exits 5
+  by default. Header cwd must be a non-empty absolute path (empty/relative -> missing-header-cwd).
 - Liveness (read-only): `/proc/<pid>/{cwd,cmdline}` scan (fake-dir testable), session-integrity
   owners/claims (real layout below), mailbox presence (including `sessionFile: null`) under the
   registry root `PI_MAILBOX_DIR` > `~/.pi/agent/mailbox` (F1; default does **not** follow
@@ -49,7 +52,12 @@ Implemented:
 
 - Sessions-scoped lock derived from `sha256(canonical(sessionsDir)).slice(0,16)` under
   `<state-dir>/lock/<hash>/` plus host-local shared mirror so different `--state-dir` values still
-  exclude on the same sessions tree; dead-holder reclamation with graveyard + audit log.
+  exclude on the same sessions tree; dead-holder reclamation with graveyard + audit log. Same-host
+  live holders are never reclaimed by age; a fresh holder-missing lock dir has a grace window
+  (mkdir/write race) and failed holder writes never recursively delete another owner's lock.
+- `recoverUnfinished` filters transactions by their recorded `sessionsDir` (shared state dir across
+  agent dirs) and quarantines empty-journal tx dirs under `<state-dir>/quarantine/` instead of
+  blocking every future apply; `createTx` writes the `begin` event atomically with journal creation.
 - `apply`: default dry-run (zero writes, no state/lock); real writes require `--yes` or
   `--plan <file> --yes`. Flow: lock -> recover unfinished tx -> plan/checksum -> target conflicts
   -> source hash/size/mtime drift -> path/symlink safety -> free-space -> mandatory full liveness
@@ -69,7 +77,9 @@ Implemented:
   V4 no duplicate sessionId anywhere in sessions tree (copy mode exempt + advisory), V5 target
   basename <= 255 bytes, V6 companion/nested/artifacts fidelity + orphan not moved; advisories
   include symlink intermediate layer and parent-ref notes. Exit 0/7.
-- `rollback --tx <id>`: three-state per file (`clean` / `append-only` / `refuse`), default policy
+- `rollback --tx <id>`: takes the same sessions-scoped lock as apply, validates task/companion
+  paths stay within sessionsDir, verifies `origHeaderBytesSha256` when present, refuses an
+  unfinished earlier rollback (`rollback-begin` without `rollback-done`), and uses three-state per file (`clean` / `append-only` / `refuse`), default policy
   `refuse`; `--rollback-policy append` restores the recorded header byte range in place and
   preserves/shifts appended bytes (length = original + N, E1). Covers top-level + nested headers,
   in-place nested headers (scope `inplace`, `rollback-inplace`), paired companion dirs, and

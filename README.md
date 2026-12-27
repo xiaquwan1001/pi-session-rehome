@@ -353,16 +353,18 @@ automatically recovers unfinished transactions before applying.
   root sets), `parentRefs`, `mismatchGroups`, `conflicts`, and `planChecksum`. `--residual`
   additionally adds `residuals[]` (read-only report); repair selection flags add
   `residualSelection` and `residualRepairs[]`.
-- **`planChecksum` canonical input** is fixed: `{schema, agentDir, sessionsDir, mappings, items}`
-  with `{sessionId, sourcePath, targetPath, status, sourceSize, sourceMtimeMs, hashes:{sourceSha256,
-  nonHeaderSha256}}`; keys sorted lexically, items sorted by `sourcePath`; `generatedAt`, `warnings`,
-  `summary`, `liveness`, `conflicts` are excluded. Residual selection is folded in only when
+- **`planChecksum` canonical input** covers every plan value apply writes or trusts:
+  `{schema, mode, agentDir, sessionsDir, mappings, items, blockingConflicts, artifactsByBucket,
+  targetBucketSnapshots}`. Each item includes identity/source size/mtime/hashes, write targets
+  (`header{cwd,parentSession}`, `parentRef`), paired companion `{from,to,paired,manifest}` and
+  `nestedSessions[]` rewrite targets/hashes; blocking conflicts, artifact manifests and
+  target-bucket snapshots are folded in so tampering a reviewed plan fails verification.
+  `generatedAt`, `warnings`, `summary`, `liveness`, advisory conflicts and residual report-only
+  fields are excluded. Residual selection is folded in only when
   `residualSelection`/`residualRepairs` are present, including per-repair `companionManifest`,
-  per-nested `{relativePath, sessionId, cwd, parentSession, parentRef, rewriteEligible, hashes}`
-  rewrite targets, and (for `inplace` repairs) `inplace`, `sourcePath`/`targetPath`,
-  `sourceSize`/`sourceMtimeMs`, `header{cwd,parentSession}` and repair `hashes`, so tampering a
-  repair plan (including a nested target) fails checksum verification; default plan checksums
-  remain backward-compatible. Use `--print-checksum-input` to inspect it.
+  per-nested rewrite targets, and (for `inplace` repairs) `inplace`, `sourcePath`/`targetPath`,
+  `sourceSize`/`sourceMtimeMs`, `header{cwd,parentSession}` and repair `hashes`. Use
+  `--print-checksum-input` to inspect it.
 - Exit codes: `0` success; `2` usage/mapping errors; `3` mapping conflicts
   (`overlapping-mappings`, `mapping-chain-ambiguous`); `5` only with `--fail-on-live` (or in MVP-1
   apply). Per-item header conflicts are reported and skipped, not exit 3.
