@@ -6,8 +6,7 @@
 ## 1. 环境要求
 
 - Node.js **>= 22.19**（`package.json` 的 `engines` 字段；无 transpile/bundler）。
-- **零运行时依赖**：`dependencies` 与 `devDependencies` 均为空，只用 Node 内置模块（`node:fs`、
-  `node:test`、`node:crypto` 等）。
+- **运行时依赖**：仅 `pi-session-jsonl`（`>=0.1.0`），用于只读解析会话头和尾部。源码检出后用 `npm install --no-package-lock` 安装；测试使用 `node:test`。
 - **ESM**：`"type": "module"`，文件后缀统一 `.mjs`。
 - 平台：Linux / macOS（MVP 目标；Windows 见 `docs/design.md` 的 Phase 3）。
 - 不需要网络、不需要启动 `pi`、不加载任何 pi 插件。

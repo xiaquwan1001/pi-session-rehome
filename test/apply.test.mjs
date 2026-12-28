@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { buildMigrateFixture, migrateArgs, runCli } from "./helpers.mjs";
 import { analyzeHeaderFileBasic, discoverHeader, hashRanges } from "../lib/header.mjs";
 import { computePlanChecksum } from "../lib/plan.mjs";
@@ -162,6 +162,30 @@ test("apply preserves source file mode (0600)", () => {
     assert.equal(r.status, 0, r.stderr);
     const targetPath = join(fx.sessionsDir, fx.newBucket, fx.parentFileName);
     assert.equal(statSync(targetPath).mode & 0o777, 0o600);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("apply preserves read-only companion and artifact files", () => {
+  const { root, fx } = setup();
+  try {
+    const mtime = new Date("2020-01-04T00:00:00.000Z");
+    const files = [fx.transcriptPath, join(fx.artifactsDir, "run-0_worker_output.md")].map((source) => {
+      utimesSync(source, mtime, mtime);
+      chmodSync(source, 0o444);
+      const target = join(fx.sessionsDir, fx.newBucket, relative(join(fx.sessionsDir, fx.oldBucket), source));
+      return { source, bytes: readFileSync(source), target };
+    });
+
+    const r = cli(fx, ["apply", "--yes", "--ignore-fresh", ...migrateArgs(fx), ...mapArgs(fx), "--json"]);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    for (const { source, target, bytes } of files) {
+      assert.equal(existsSync(source), false);
+      assert.deepEqual(readFileSync(target), bytes);
+      assert.equal(statSync(target).mode & 0o777, 0o444);
+      assert.equal(Math.round(statSync(target).mtimeMs), mtime.getTime());
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

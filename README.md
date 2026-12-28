@@ -51,7 +51,7 @@ other byte in the session file is preserved verbatim. Session IDs do not change.
 
 ## Install
 
-Requires Node.js **>= 22.19** on Linux or macOS. Zero runtime dependencies, no build step.
+Requires Node.js **>= 22.19** on Linux or macOS. The only runtime dependency is `pi-session-jsonl`; no build step is needed.
 
 ```bash
 # install globally (provides the `pi-session-rehome` command)
@@ -113,7 +113,8 @@ First-screen help lists exactly five commands: `scan`, `plan`, `apply`, `verify`
 }
 ```
 
-TSV rows are `from<TAB>to[<TAB>mode]`, with `#` comments and blank lines ignored. Modes:
+TSV rows are exactly `from<TAB>to[<TAB>mode]`, with `#` comments and blank lines ignored.
+An empty source or target, or an extra column, is a usage error (exit 2). Modes:
 
 - `exact` (default for `--from/--to` and map files without a mode): only that exact cwd matches.
 - `subtree` (default for `--from-root/--to-root`): the cwd and everything under it match,
@@ -121,6 +122,10 @@ TSV rows are `from<TAB>to[<TAB>mode]`, with `#` comments and blank lines ignored
 
 Mappings are validated up front: paths must be absolute, target cannot be `/`, `from` and `to`
 must differ, and overlapping mappings / ambiguous chains are rejected with exit code 3.
+For example, a subtree move from `/a` to `/b` also maps `/a/x` to `/b/x`, so a second mapping
+from `/b/x` would form a chain. An exact move from `/a` to `/b` does not have that ambiguity.
+A subtree move between an ancestor and a descendant is rejected in either direction: its output
+could match the same mapping again on a second run.
 
 ### Rename follow-up decisions (Phase 1)
 
@@ -505,7 +510,7 @@ scripts/     check-hardcode.mjs, check-pack.mjs, gate.sh
 docs/        design.md (implementation summary), development.md (contributor workflow)
 ```
 
-Zero runtime npm dependencies (Node built-ins only), ESM, Node >= 22.19. The published npm
+ESM, Node >= 22.19. Run `npm install --no-package-lock` before testing a checkout. The published npm
 package contains `bin/`, `lib/`, `LICENSE`, `README.md`, `docs/design.md` and
 `docs/development.md`; local design archives and session transcripts are not published.
 

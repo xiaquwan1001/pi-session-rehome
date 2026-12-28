@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  appendFileSync,
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -111,6 +114,33 @@ test("rollback clean: restores original bytes, companion, nested, artifacts; def
     assert.equal(Math.round(statSync(fx.transcriptPath).mtimeMs), originalTimes.transcript, "rollback restores transcript mtime");
     assert.equal(Math.round(statSync(join(fx.artifactsDir, "run-0_worker_meta.json")).mtimeMs), originalTimes.artifactMeta, "rollback restores artifact mtime");
     assert.equal(existsSync(fx.orphanDir), true, "orphan untouched");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("clean rollback restores read-only top-level and nested session files", () => {
+  const { root, fx } = setup();
+  try {
+    const after = pathsAfter(fx);
+    const files = [
+      [fx.parentPath, after.targetTop],
+      [fx.nestedSessionPath, after.targetNested],
+    ].map(([source, target]) => {
+      chmodSync(source, 0o400);
+      return { source, target, bytes: readFileSync(source) };
+    });
+    const applied = applyOnce(fx);
+    for (const { target } of files) assert.equal(statSync(target).mode & 0o777, 0o400);
+
+    const rb = cli(fx, ["rollback", "--tx", applied.txid, ...migrateArgs(fx), "--json"]);
+    assert.equal(rb.status, 0, rb.stderr + rb.stdout);
+    assert.equal(JSON.parse(rb.stdout).status, "rolled-back");
+    for (const { source, target, bytes } of files) {
+      assert.equal(existsSync(target), false);
+      assert.deepEqual(readFileSync(source), bytes);
+      assert.equal(statSync(source).mode & 0o777, 0o400);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -267,6 +297,80 @@ test("refuse state: same-size body byte tamper is refused; clean sibling does no
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("rollback append preserves bytes attached directly to an unterminated header", (t) => {
+  const { root, fx } = setup({ includeChild: false, includeCompanion: false, includeArtifacts: false });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(fx.parentPath, fx.parentRawHeader);
+  const { txid } = applyOnce(fx);
+  appendFileSync(pathsAfter(fx).targetTop, "appended bytes");
+  const rb = cli(fx, ["rollback", "--tx", txid, "--rollback-policy", "append", ...migrateArgs(fx), "--json"]);
+  assert.equal(rb.status, 0, rb.stderr + rb.stdout);
+  assert.equal(readFileSync(fx.parentPath, "utf8"), fx.parentRawHeader + "appended bytes");
+});
+
+test("rollback append refuses a journal range shifted onto an equal-length final message", (t) => {
+  const { root, fx } = setup({ includeChild: false, includeCompanion: false, includeArtifacts: false });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const message = JSON.stringify({ type: "message", text: "keep this" }).padEnd(Buffer.byteLength(fx.parentRawHeader));
+  writeFileSync(fx.parentPath, `${fx.parentRawHeader}\n${message}`);
+  const { txid, txDir } = applyOnce(fx);
+  appendFileSync(pathsAfter(fx).targetTop, "\nappended bytes");
+  const journal = join(txDir, "journal.jsonl");
+  const events = readFileSync(journal, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const backup = events.find((ev) => ev.event === "header-backup");
+  backup.headerByteStart = backup.headerByteEnd + 1;
+  backup.headerByteEnd = backup.writtenSize;
+  assert.equal(backup.headerByteEnd - backup.headerByteStart, Buffer.byteLength(message));
+  writeFileSync(journal, events.map((ev) => JSON.stringify(ev)).join("\n") + "\n");
+  const before = snapshotTree(fx.sessionsDir);
+  const rb = cli(fx, ["rollback", "--tx", txid, "--rollback-policy", "append", ...migrateArgs(fx), "--json"]);
+  assert.equal(rb.status, 7, rb.stderr + rb.stdout);
+  assert.equal(JSON.parse(rb.stdout).files[0].reason, "corrupt-header-range");
+  assert.deepEqual(snapshotTree(fx.sessionsDir), before);
+});
+
+test("rollback refuses a dangling source symlink without changing any sibling", (t) => {
+  const { root, fx } = setup();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { txid } = applyOnce(fx);
+  symlinkSync("missing", fx.parentPath);
+  const before = snapshotTree(fx.sessionsDir);
+  const rb = cli(fx, ["rollback", "--tx", txid, ...migrateArgs(fx), "--json"]);
+  assert.equal(rb.status, 7, rb.stderr + rb.stdout);
+  assert.deepEqual(snapshotTree(fx.sessionsDir), before);
+});
+
+test("rollback never unlinks an existing read-only file at a temporary name", (t) => {
+  const { root, fx } = setup();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { txid } = applyOnce(fx);
+  const tmp = join(fx.sessionsDir, fx.oldBucket, `.rehome-rollback-${txid}-0.tmp`);
+  writeFileSync(tmp, "user notes", { mode: 0o400 });
+  const rb = cli(fx, ["rollback", "--tx", txid, ...migrateArgs(fx), "--json"]);
+  assert.equal(rb.status, 0, rb.stderr + rb.stdout);
+  assert.equal(readFileSync(tmp, "utf8"), "user notes");
+  assert.deepEqual(readFileSync(fx.parentPath), fx.parentOriginalBytes);
+});
+
+test("rollback refuses a shifted header range even when the restored size would match", (t) => {
+  const { root, fx } = setup();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { txid, txDir } = applyOnce(fx);
+  const journal = join(txDir, "journal.jsonl");
+  const events = readFileSync(journal, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const backup = events.find((ev) => ev.event === "header-backup" && ev.scope === "nested");
+  backup.headerByteStart += 10;
+  backup.headerByteEnd += 10;
+  const badJournal = events.map((ev) => JSON.stringify(ev)).join("\n") + "\n";
+  writeFileSync(journal, badJournal);
+  const before = snapshotTree(fx.sessionsDir);
+  const rb = cli(fx, ["rollback", "--tx", txid, ...migrateArgs(fx), "--json"]);
+  assert.equal(rb.status, 7, rb.stderr + rb.stdout);
+  assert.ok(JSON.parse(rb.stdout).files.some((f) => f.reason === "corrupt-header-range"));
+  assert.deepEqual(snapshotTree(fx.sessionsDir), before);
+  assert.equal(readFileSync(journal, "utf8"), badJournal);
 });
 
 test("rollback preconditions: unknown tx, token-free usage (exit 2), unreadable journal refused", () => {

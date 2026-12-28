@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   MappingError,
@@ -55,6 +55,8 @@ test("mapping file JSON and TSV parsing + bad input errors", () => {
     const badJson = join(dir, "bad.json");
     writeFileSync(badJson, "{ not json");
     expectMappingError(() => parseMappingFile(badJson), 2);
+    writeFileSync(badJson, JSON.stringify([{ from: "/a", to: "/b", mode: ["subtree"] }]));
+    expectMappingError(() => parseMappingFile(badJson), 2);
     const badTsv = join(dir, "bad.tsv");
     writeFileSync(badTsv, "/only-one-column\n");
     expectMappingError(() => parseMappingFile(badTsv), 2);
@@ -87,6 +89,42 @@ test("mapping validation: relative, root target, from==to, unknown mode, same fr
     3,
     "overlapping-mappings",
   );
+});
+
+test("mapping rejects unresolved tilde, malformed file URLs and NUL on either side as usage errors", () => {
+  for (const path of ["~someone/dir", "file://other-host/path", "file:///a%2Fb", "/a\0b", "file:///a%00b", "/a\0/../b", "file:///a%00/../b"]) {
+    expectMappingError(() => parseCliMappings([{ from: path, to: "/new" }]), 2);
+    expectMappingError(() => parseCliMappings([{ from: "/old", to: path }]), 2);
+  }
+  const [valid] = parseCliMappings([{ from: "file:///old%20dir", to: "~/new" }]);
+  assert.equal(valid.from, "/old dir");
+  assert.equal(valid.to, join(homedir(), "new"));
+});
+
+test("TSV rejects shifted and extra columns instead of silently changing the mapping", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rehome-tsv-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "map.tsv");
+  for (const line of ["\t/a\t/b", "/a\t/b\texact\t/c", "/a\t/b\t\tsubtree"]) {
+    writeFileSync(file, line + "\n");
+    expectMappingError(() => parseMappingFile(file), 2);
+  }
+});
+
+test("subtree output can reach a second source below the target root (D5)", () => {
+  // /a/b/b would become /a/b, then /a on a second run.
+  const upwards = { from: "/a/b", to: "/a", mode: "subtree" };
+  expectMappingError(() => parseCliMappings([upwards]), 3, "mapping-chain-ambiguous");
+  assert.equal(parseCliMappings([{ ...upwards, mode: "exact" }]).length, 1);
+  const tree = { from: "/a", to: "/b", mode: "subtree" };
+  for (const mode of ["exact", "subtree"]) {
+    const next = { from: "/b/child", to: "/c", mode };
+    for (const pairs of [[tree, next], [next, tree]]) {
+      expectMappingError(() => parseCliMappings(pairs), 3, "mapping-chain-ambiguous");
+    }
+    assert.equal(parseCliMappings([{ ...tree, mode: "exact" }, next]).length, 2);
+    assert.equal(parseCliMappings([tree, { ...next, from: "/b2/child" }]).length, 2);
+  }
 });
 
 test("mapping chain / cycle rejection (D5)", () => {
