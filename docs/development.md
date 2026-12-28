@@ -211,8 +211,8 @@ node scripts/check-pack.mjs                           # 真实 tarball 白名单
 - **结论**：不是发布前检查（`scripts/gate.sh` / `scripts/check-pack.mjs`）误删；是显式清理命令
   按预期执行。目录未进入外层 `agent-utility` 的 git 索引，但独立 git 仓已推远端且保留备份，
   无数据丢失。
-- **恢复**：`tar -xzf /tmp/pi-session-rehome-local-20261224-123315.tar.gz` 解回
-  `pi-related/pi-packages/pi-session-rehome`，`git status` 干净、HEAD `c70b85d`；
+- **恢复**：`tar -xzf /tmp/pi-session-rehome-local-20261224-123315.tar.gz` 解回当时布局的
+  `pi-related/pi-packages/pi-session-rehome`（现 `~/agent-utility/npm-packages/pi-session-rehome`），`git status` 干净、HEAD `c70b85d`；
   npm 全局包 `pi-session-rehome@0.1.0` 同时保留。
 - **改进**：清理命令中执行 `rm -rf` 前先 `cd` 到父目录或工作区外并断言目标存在；不要在会话
   cwd 位于待删目录时执行删除。发布清理只删除明确的本地检出，不删除 `~/.local/state/pi-session-rehome`。
