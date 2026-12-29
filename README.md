@@ -13,11 +13,12 @@ Current release: **MVP-1**. `scan` and `plan` are read-only; `apply` executes a 
 migration (default dry-run; real writes require `--yes` or `--plan <file> --yes`), and `verify` /
 `rollback` complete the loop. The hidden dev/CI `selftest` works only in temp dirs.
 
-> **rollback-window:** 目标文件被 pi 打开后只能 append 或拒绝；需要长期回滚请用 --keep-source 或 --backup copy
+> **rollback-window:** 目标文件被 pi 打开后只能 append 或拒绝；MVP-1 仅保留 tx journal/header 备份，--keep-source 与 --backup copy 尚未实现（CLI 会拒绝）
 >
 > Default `apply` behavior is `--mode move --backup header`; clean rollback is only possible while
-> the target file has not been opened by pi. See "Rollback window warning" below before running a
-> real migration.
+> the target file has not been opened by pi. `--keep-source` and `--backup copy` are **not**
+> implemented in MVP-1; take your own snapshot of the sessions tree and state dir if you need a
+> long-term backup. See "Rollback window warning" below before running a real migration.
 
 ## Why this tool exists (storage background)
 
@@ -288,7 +289,8 @@ pi-session-rehome rollback --tx <txid> --rollback-policy append \
 `--prune-empty-buckets`, `--min-free-bytes <n>`, `--fresh-window <sec>`, `--ignore-fresh`,
 `--allow-bucket-collision`, `--allow-mismatched-dirs`, `--json`, `--quiet`, `--verbose`.
 `--mode copy` is preview-only in `plan`/`verify` (exempts V4 with `copy-mode-duplicate-id`);
-`--keep-source`, `--backup copy`, `--prune-tx`, `--include-stray`, `--include-bad` are Phase 2.
+`--keep-source`, `--backup copy`, `--prune-tx`, `--include-stray`, `--include-bad` are Phase 2 and
+currently rejected/unsupported (do not rely on them as a backup option in MVP-1).
 
 Exit codes: `0` success/nothing-to-do; `2` usage/mapping error; `3` mapping/target conflict (no
 writes); `4` lock held by a live process; `5` apply preflight hit live activity/freshness/drift
@@ -481,14 +483,36 @@ MVP-0.
 
 ## Rollback window warning (R13)
 
-> `rollback-window: 目标文件被 pi 打开后只能 append 或拒绝；需要长期回滚请用 --keep-source 或 --backup copy`
+> `rollback-window: 目标文件被 pi 打开后只能 append 或拒绝；MVP-1 仅保留 tx journal/header 备份，--keep-source 与 --backup copy 尚未实现（CLI 会拒绝）`
 
 Default `apply` behavior is `--mode move` + `--backup header`. Rollback is only clean while
 the target file has not been opened by pi. Opening a session in pi may append a trailing newline,
 append a `thinking_level_change`, or rewrite the file (header `version < 3`), after which rollback
-can only be append-only (`--rollback-policy append`) or refuse. For long-term/unconditional
-rollback use `--keep-source` (pristine copies under `state/tx/<txid>/sources/`) or `--backup copy`;
-both consume disk space (~2x the migrated set). `plan` prints this line on every run.
+can only be append-only (`--rollback-policy append`) or refuse. `--keep-source` and `--backup copy`
+are Phase 2 and **not available in MVP-1**: the CLI rejects `--backup copy` and reports
+`--keep-source` as an unknown option. If you need a long-term backup, snapshot the sessions tree and
+state dir yourself before `apply --yes`. `plan` prints this line on every run.
+
+## Post-commit source drift
+
+Targets are committed before sources are removed. To avoid losing appends or newly created files in
+that window, `apply` does not unlink source paths directly: before any destructive delete it
+atomically renames each source file/dir to a hidden same-directory quarantine, verifies the isolated
+inode against the plan's full source hash / directory manifest (bounded by the journal
+`retire-source*` events, not just `stat`), and only deletes the quarantines after every source
+passes. If any drift is found (appended bytes, new/changed file, new directory, or a path that
+reappears after isolation), apply refuses destructive removal, restores the quarantines where
+possible, keeps **both** the source with its new bytes and the committed target, writes a
+`remove-refused` journal event, leaves the tx as `removal-refused`, and exits `6` with the txid.
+`rollback --tx <id>` reports `removal-refused-preserved-both` (exit 7) instead of discarding
+anything; reconcile the two copies and re-run `plan`/`apply`. Crash recovery restores retired
+sources before rolling back committed targets, or finishes deleting only the verified quarantines
+once a remove event was journaled; new files created at the original source paths are never
+deleted.
+
+Stop all writers before migrating and keep them stopped until verification finishes. Renaming a
+source does not revoke an open file descriptor: a writer can still modify the old inode after the
+last check. Neither the quarantine nor a header backup protects those late writes.
 
 ## Environment overrides
 
