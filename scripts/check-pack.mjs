@@ -8,30 +8,38 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import pkg from "../package.json" with { type: "json" };
 
 const SELF = resolve(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SELF, "..", "..");
 
-const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-pack-"));
-let failed = false;
-try {
-  const pack = spawnSync("npm", ["pack", "--json", "--pack-destination", root], {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-  });
-  if (pack.status !== 0) {
-    console.error(pack.stdout);
-    console.error(pack.stderr);
-    console.error("check-pack: npm pack failed");
-    process.exit(1);
-  }
-  const meta = JSON.parse(pack.stdout);
-  const files = meta[0]?.files?.map((f) => f.path) ?? [];
-  if (files.length === 0) {
-    console.error("check-pack: empty file list");
-    failed = true;
+function checkManifest(stdout) {
+  let meta;
+  try {
+    meta = JSON.parse(stdout);
+  } catch {
+    console.error("check-pack: invalid npm pack JSON");
+    return false;
   }
 
+  // We pack one package. npm 12 keys the result by package name; older npm returns [entry].
+  const entry = Array.isArray(meta) ? meta[0] : meta?.[pkg.name];
+  if (
+    !entry || Object.keys(meta).length !== 1 ||
+    (entry.name !== undefined && entry.name !== pkg.name) ||
+    !Array.isArray(entry.files) ||
+    !entry.files.every((file) => typeof file?.path === "string" && file.path.trim() !== "")
+  ) {
+    console.error("check-pack: invalid npm pack metadata or file list");
+    return false;
+  }
+  const files = entry.files.map((file) => file.path);
+  if (files.length === 0) {
+    console.error("check-pack: empty file list");
+    return false;
+  }
+
+  let failed = false;
   const forbidden = files.filter(
     (f) =>
       f.startsWith("docs/sessions/") ||
@@ -64,6 +72,22 @@ try {
       failed = true;
     }
   }
+  return !failed;
+}
+
+const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-pack-"));
+let failed = false;
+try {
+  const pack = spawnSync("npm", ["pack", "--json", "--pack-destination", root], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  if (pack.status !== 0) {
+    console.error(pack.stdout);
+    console.error(pack.stderr);
+    throw new Error("check-pack: npm pack failed");
+  }
+  if (!checkManifest(pack.stdout)) failed = true;
 
   const tgz = readdirSync(root).find((f) => f.endsWith(".tgz"));
   if (!tgz) {
