@@ -64,13 +64,21 @@ Implemented:
   no symlink following) -> bucket-level artifacts staging/rename only when whole bucket migrates
   -> remove sources -> done. Every migrated file preserves source `mode`/`mtime`/`atime`
   (pi-hub derives session `updatedAt` and ordering from file `mtime`; D12). Write-phase failures
-  auto-roll back and exit 6 with tx id.
+  attempt recovery and exit 6 with tx id; check both the original failure and the recovery result.
 - Journal events: `begin`, `stage`, `header-backup` (target `headerByteStart`/`headerByteEnd`,
   `origHeaderBytes`, `sourceSize`/`sourceMtimeMs`/`sourceAtimeMs`/`writtenSize`/`writtenSha256`/
   `nonHeaderSha256`), `commit-file`,
   `stage-companion`, `companion-file-staged`, `commit-companion`, `stage-artifacts`,
   `artifact-file-staged`, `commit-artifacts`, `remove-source*`, `done`. Six-branch `recover`
   decision table with branch audit and torn-journal refusal.
+- Before the first `remove-source*`, recovery plans the whole move without writing. It reconciles
+  the v1 metadata and WAL paths, verifies the original or retired source, and checks the staging
+  or renamed output. Top and rewritten nested bytes use `header-backup` write digests (also
+  recorded with `--backup none`); verbatim children use the source manifest. Unlisted entries,
+  even empty subdirectories not represented by manifest paths, cannot be discarded. A stage
+  record alone does not authorize deleting an unknown partial file. Missing or conflicting
+  evidence stops automatic recovery before cleanup. Once removal has started, the separate
+  completion branch applies. `remove-refused` preserves both sides for manual reconciliation.
 - `verify` (read-only): V1 target bucket location, V2 header cwd, V3 identity (basename + id),
   V4 no duplicate sessionId anywhere in sessions tree (copy mode exempt + advisory), V5 target
   basename <= 255 bytes, V6 companion/nested/artifacts fidelity + orphan not moved; advisories

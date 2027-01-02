@@ -7,7 +7,10 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +18,8 @@ import { join } from "node:path";
 import { buildMigrateFixture, migrateArgs, runCli } from "./helpers.mjs";
 import { runApply } from "../lib/apply.mjs";
 import { parseCliMappings } from "../lib/mapping.mjs";
-import { recoverTx, txDirFor } from "../lib/tx.mjs";
+import { readJournal, recoverTx, txDirFor } from "../lib/tx.mjs";
+import { diffSnapshots, snapshotTree } from "../lib/snapshot.mjs";
 
 function setup(options = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-removal-window-"));
@@ -76,6 +80,140 @@ function hiddenLeftovers(dir) {
   if (!existsSync(dir)) return [];
   return readdirSync(dir).filter((name) => name.startsWith(".rehome-"));
 }
+
+// Interrupt the writer, not a reconstructed journal. Snapshot after fault injection,
+// before apply's catch (including any attempt to undo retirement) and the next apply.
+const delta = '{"type":"message","text":"only-after-commit"}\n';
+function interrupted(t, { change, copies = 0, retire = false, reverse = false, backup = "header" } = {}) {
+  const { root, fx, paths, liveOptions, mappings } = setup();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  if (reverse) renameSync(fx.childPath, join(fx.sessionsDir, fx.oldBucket, "0_child.jsonl"));
+  const rel = join("run-0", "J.jsonl");
+  const verbatimBytes = JSON.stringify({ type: "session", id: "J", cwd: fx.staysCwd }) + "\n";
+  writeFileSync(join(fx.companionDir, rel), verbatimBytes);
+  const targets = targetPaths(fx);
+  const sessions = () => snapshotTree(fx.sessionsDir);
+  const tx = () => snapshotTree(join(fx.stateDir, "tx"));
+  const count = () => Object.entries(snapshotTree(root)).filter(([p, e]) =>
+    e.type === "file" && readFileSync(join(root, p)).includes(delta)).length;
+  const original = sessions();
+  let before;
+  const interrupt = ({ journal, op, quarantine }) => {
+    if (retire && op.kind !== "artifacts") return;
+    const { events, torn } = readJournal(journal.txDir);
+    assert.equal(torn, false);
+    assert.equal(events.at(-1).event, retire ? "retire-source-artifacts" : "commit-artifacts");
+    const files = events.filter((e) => e.event === "commit-file");
+    const ids = ["sess-parent", "sess-child"];
+    assert.deepEqual(files.map((e) => e.sessionId), reverse ? ids.reverse() : ids);
+    const nested = join(targets.companion, "run-0", "session.jsonl");
+    const verbatim = join(targets.companion, rel);
+    const artifact = join(targets.artifacts, "run-0_worker_output.md");
+    const backups = events.filter((e) => e.event === "header-backup");
+    assert.ok(backups.some((e) => e.scope === "top" && e.targetPath === targets.top && e.writtenSha256));
+    assert.ok(backups.some((e) => e.scope === "nested" && e.targetPath === nested && e.writtenSha256));
+    assert.ok(!backups.some((e) => e.targetPath === verbatim));
+    assert.equal(readFileSync(verbatim, "utf8"), verbatimBytes);
+    assert.ok(readFileSync(nested, "utf8").includes(fx.newCwd));
+    assert.ok(existsSync(artifact));
+    assert.equal(count(), 0);
+    change?.({ ...targets, nested, verbatim, artifact, files, fx, quarantine });
+    assert.equal(count(), copies);
+    before = { sessions: sessions(), tx: tx(), txDir: journal.txDir };
+    throw new Error("interrupt after commit");
+  };
+  let error;
+  try {
+    applyWithHooks(fx, paths, liveOptions, mappings, retire ? { afterRetire: interrupt } : { beforeRemovals: interrupt }, { backup });
+  } catch (e) { error = e; }
+  assert.ok(before, error?.message ?? "did not reach interruption");
+  assert.equal(error.exitCode, 6);
+  if (!change) {
+    assert.equal(error.recovery?.action, "rollback", error.recoveryError?.message);
+    assert.deepEqual(diffSnapshots(original, sessions()), []);
+    assert.equal(recoverTx(before.txDir).status, "done");
+    assert.equal(applyWithHooks(fx, paths, liveOptions, mappings).result.status, "applied");
+    return;
+  }
+  const preserved = () => {
+    assert.equal(count(), copies, "unique delta preserved");
+    assert.deepEqual(sessions(), before.sessions);
+    assert.deepEqual(tx(), before.tx);
+  };
+  preserved();
+  assert.equal(error.recoveryError?.code, "recover-cannot-decide");
+  assert.throws(() => recoverTx(before.txDir), { code: "recover-cannot-decide", exitCode: 6 });
+  preserved();
+  assert.throws(() => applyWithHooks(fx, paths, liveOptions, mappings), { code: "recover-cannot-decide", exitCode: 6 });
+  preserved();
+}
+
+for (const retire of [false, true]) {
+  for (const backup of ["header", "none"]) {
+    test(`WAL clean real recovery: retire=${retire}, backup=${backup}`, (t) => interrupted(t, { retire, backup }));
+  }
+  for (const key of ["top", "verbatim", "nested", "artifact"]) {
+    test(`WAL preserve real ${key} append: retire=${retire}`, (t) => interrupted(t, {
+      retire, copies: 1, change: (paths) => appendFileSync(paths[key], delta),
+    }));
+  }
+}
+for (const [name, change, copies = 0] of [
+  ["new file", ({ companion }) => writeFileSync(join(companion, "unique.dat"), delta), 1],
+  ["new empty dir", ({ artifacts }) => mkdirSync(join(artifacts, "empty"))],
+  ["lost nested file", ({ nested }) => unlinkSync(nested)],
+  ["changed same size", ({ artifact }) => writeFileSync(artifact, "# change\n")],
+  ["replaced by dir", ({ verbatim }) => { unlinkSync(verbatim); mkdirSync(verbatim); }],
+  ["replaced by link", ({ verbatim, fx }) => { unlinkSync(verbatim); symlinkSync(join(fx.companionDir, "run-0", "J.jsonl"), verbatim); }],
+  ["missing source companion", ({ fx }) => rmSync(fx.companionDir, { recursive: true })],
+  ["changed source artifact", ({ fx }) => writeFileSync(join(fx.artifactsDir, "run-0_worker_output.md"), "# change\n")],
+]) {
+  test(`WAL refuse real directory drift: ${name}`, (t) => interrupted(t, { change, copies, backup: "none" }));
+}
+for (const reverse of [false, true]) {
+  for (const missing of [0, 1]) {
+    for (const copies of [0, 1]) {
+      test(`WAL missing source: reverse=${reverse}, index=${missing}, peer append=${copies}`, (t) => interrupted(t, {
+        reverse, copies, change: ({ files }) => {
+          unlinkSync(files[missing].sourcePath);
+          if (copies) appendFileSync(files[1 - missing].targetPath, delta);
+        },
+      }));
+    }
+  }
+}
+
+test("WAL clean orphan adoption uses the already-migrated parent as owner", (t) => {
+  const { root, fx, paths, liveOptions, mappings } = setup({
+    includeChild: false, includeCompanion: false, includeOrphan: false, includeArtifacts: false,
+  });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  assert.equal(applyWithHooks(fx, paths, liveOptions, mappings).result.status, "applied");
+  const dir = join(fx.sessionsDir, fx.oldBucket, fx.parentFileName.slice(0, -6));
+  mkdirSync(dir, { recursive: true });
+  const header = { type: "session", version: 3, id: "orphan-nested", cwd: fx.oldCwd, parentSession: fx.parentPath };
+  writeFileSync(join(dir, "session.jsonl"), JSON.stringify(header) + "\n");
+  const before = snapshotTree(fx.sessionsDir);
+  let reached = false;
+  const hooks = {
+    beforeRemovals({ journal }) {
+      const commit = readJournal(journal.txDir).events.at(-1);
+      assert.equal(commit.event, "commit-companion");
+      assert.equal(commit.sourcePath, targetPaths(fx).top);
+      assert.equal(commit.sourceDir, dir);
+      assert.ok(commit.residualId);
+      reached = true;
+      throw new Error("interrupt adoption");
+    },
+  };
+  let error;
+  try {
+    applyWithHooks(fx, paths, liveOptions, mappings, hooks, { residualSelection: { all: true } });
+  } catch (e) { error = e; }
+  assert.ok(reached, error?.message);
+  assert.equal(error.recovery?.action, "rollback", error.recoveryError?.message);
+  assert.deepEqual(diffSnapshots(before, snapshotTree(fx.sessionsDir)), []);
+});
 
 test("A6 positive control: normal move still works, leaves no quarantine files, and rollback still restores", () => {
   const { root, fx, paths, liveOptions, mappings } = setup();
@@ -276,7 +414,7 @@ test("A6 interruption: failure after atomic retire restores source and rolls bac
   }
 });
 
-test("A6 recover: retire without remove-source restores quarantined source then rolls back target", () => {
+test("A6 recover: without a plan, preserve both the retired source and the unverified target", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-recover-retire-"));
   try {
     const txDir = join(root, "tx", "r1");
@@ -300,13 +438,9 @@ test("A6 recover: retire without remove-source restores quarantined source then 
         .map((e) => JSON.stringify(e))
         .join("\n") + "\n",
     );
-    const res = recoverTx(txDir, { txid: "r1" });
-    assert.equal(res.action, "rollback");
-    assert.ok(res.branches.includes("retire-source-without-remove-source"));
-    assert.equal(existsSync(q), false, "quarantine consumed");
-    assert.equal(existsSync(src), true, "source restored from quarantine");
-    assert.equal(readFileSync(src, "utf8"), "original source\n");
-    assert.equal(existsSync(tgt), false, "target rolled back");
+    const before = snapshotTree(root);
+    assert.throws(() => recoverTx(txDir), { code: "recover-cannot-decide", exitCode: 6 });
+    assert.deepEqual(snapshotTree(root), before);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

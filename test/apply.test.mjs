@@ -638,6 +638,13 @@ test("apply --backup none succeeds; rollback refuses because no header backup wa
 });
 
 // ---- recover decision table (hand-built journals) ----
+// These historical fixtures have no plan snapshot or verifiable output. Never
+// turn them into deletion authority. See recovery.test.mjs for clean branches 1-4.
+function refuseUnprovenMove(root, txDir) {
+  const before = snapshotTree(root);
+  assert.throws(() => recoverTx(txDir), { code: "recover-cannot-decide", exitCode: 6 });
+  assert.deepEqual(snapshotTree(root), before);
+}
 function recoverFixture(root, name) {
   const txDir = join(root, "tx", name);
   const src = join(root, "src", `${name}.jsonl`);
@@ -655,25 +662,20 @@ const commitEv = (f) => ({ event: "commit-file", txid: "t", sourcePath: f.src, t
 const stageCompEv = (f) => ({ event: "stage-companion", txid: "t", sourceDir: f.srcComp, targetDir: f.tgtComp, stagingDir: f.staging });
 const commitCompEv = (f) => ({ event: "commit-companion", txid: "t", sourceDir: f.srcComp, targetDir: f.tgtComp, stagingDir: f.staging });
 
-test("recover branch 1: stage without commit-file deletes tmp, keeps source", () => {
+test("recover branch 1: preserve unverified tmp when plan evidence is absent", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-recover-"));
   try {
     const f = recoverFixture(root, "b1");
     writeFileSync(f.src, "source\n");
     writeFileSync(f.tmp, "partial tmp\n");
     writeTx(f.txDir, [{ event: "begin", txid: "b1" }, stageEv(f)]);
-    const res = recoverTx(f.txDir, { txid: "b1" });
-    assert.equal(res.action, "rollback");
-    assert.ok(res.branches.includes("stage-without-commit-file"));
-    assert.equal(existsSync(f.tmp), false, "tmp removed");
-    assert.equal(existsSync(f.src), true, "source intact");
-    assert.equal(existsSync(f.tgt), false);
+    refuseUnprovenMove(root, f.txDir);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("recover branch 2: commit-file without commit-companion removes staging, keeps source companion", () => {
+test("recover branch 2: preserve unverified staging directory when plan evidence is absent", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-recover-"));
   try {
     const f = recoverFixture(root, "b2");
@@ -690,36 +692,26 @@ test("recover branch 2: commit-file without commit-companion removes staging, ke
       stageCompEv(f),
       { event: "companion-file-staged", txid: "b2", stagingDir: f.staging, relativePath: "half.txt" },
     ]);
-    const res = recoverTx(f.txDir, { txid: "b2" });
-    assert.equal(res.action, "rollback");
-    assert.ok(res.branches.includes("commit-file-without-commit-companion"));
-    assert.equal(existsSync(f.tgt), false, "committed target rolled back");
-    assert.equal(existsSync(f.staging), false, "staging cleaned");
-    assert.equal(existsSync(join(f.srcComp, "keep.txt")), true, "source companion intact");
-    assert.equal(existsSync(f.src), true, "source file intact");
+    refuseUnprovenMove(root, f.txDir);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("recover branch 3: commit-file without remove-source rolls back target and keeps source", () => {
+test("recover branch 3: preserve unverified target when plan evidence is absent", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-recover-"));
   try {
     const f = recoverFixture(root, "b3");
     writeFileSync(f.src, "source\n");
     writeFileSync(f.tgt, "target\n");
     writeTx(f.txDir, [{ event: "begin", txid: "b3" }, stageEv(f), commitEv(f)]);
-    const res = recoverTx(f.txDir, { txid: "b3" });
-    assert.equal(res.action, "rollback");
-    assert.ok(res.branches.includes("commit-file-without-remove-source"));
-    assert.equal(existsSync(f.tgt), false);
-    assert.equal(existsSync(f.src), true);
+    refuseUnprovenMove(root, f.txDir);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("recover branch 4: commit-companion without remove-source-companion rolls back companion", () => {
+test("recover branch 4: preserve unverified companion when plan evidence is absent", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-recover-"));
   try {
     const f = recoverFixture(root, "b4");
@@ -736,11 +728,7 @@ test("recover branch 4: commit-companion without remove-source-companion rolls b
       stageCompEv(f),
       commitCompEv(f),
     ]);
-    const res = recoverTx(f.txDir, { txid: "b4" });
-    assert.equal(res.action, "rollback");
-    assert.ok(res.branches.includes("commit-companion-without-remove-source-companion"));
-    assert.equal(existsSync(f.tgtComp), false, "target companion removed");
-    assert.equal(existsSync(join(f.srcComp, "keep.txt")), true, "source companion restored/kept");
+    refuseUnprovenMove(root, f.txDir);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

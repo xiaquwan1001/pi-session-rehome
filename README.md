@@ -298,7 +298,7 @@ currently rejected/unsupported (do not rely on them as a backup option in MVP-1)
 
 Exit codes: `0` success/nothing-to-do; `2` usage/mapping error; `3` mapping/target conflict (no
 writes); `4` lock held by a live process; `5` apply preflight hit live activity/freshness/drift
-(no writes); `6` write transaction failed (auto-rolled-back or recoverable, tx id reported);
+(no writes); `6` write or recovery failed (check the tx id and recovery result before retrying);
 `7` verify/rollback precondition or rule failure.
 
 Transaction layout: `<state-dir>/tx/<txid>/{meta.json,journal.jsonl,headers/*.orig}`.
@@ -306,8 +306,17 @@ The lock directory is `<state-dir>/lock/<sha256(canonical(sessionsDir)).slice(0,
 mirrored in a host-local shared scope so two processes using different `--state-dir` values still
 mutually exclude on the same `sessionsDir` (dead holders are reclaimed into a graveyard and
 audited). Every journal record is appended + fsynced before the filesystem change it describes;
-`recover` follows the six-branch decision table and never guesses on torn journals. `apply`
-automatically recovers unfinished transactions before applying.
+real `apply` attempts recovery of unfinished transactions before starting a new one.
+
+**Interrupted move, no source removal logged:** recovery checks the entire transaction before
+restoring quarantines or deleting outputs. A commit record precedes rename; it alone does not
+prove which copy can be removed. Unexpected bytes, extra or missing files, conflicting paths or
+insufficient evidence (including older journals) stop recovery with `recover-cannot-decide`
+(exit 6). Keep writers stopped. Preserve both trees, hidden staging and quarantine entries,
+the reviewed plan and the full transaction directory. Compare independent copies offline before
+reconciling any unique changes. Do not edit the journal, retry by mapping to force a move, or
+use a header backup as a substitute for the whole tree. This check is separate from rollback
+of a completed transaction and is not atomic against external writers or I/O failure.
 
 ## What `plan` considers (semantics)
 
@@ -523,7 +532,7 @@ All defaults work with a standard pi install. These variables override non-defau
 ```
 bin/pi-session-rehome.mjs
 lib/         paths, header, mapping, scan, preflight, plan, residual, doctor, apply, verify,
-             rollback, lock, tx, fsutil, selftest, fixtures, snapshot
+             rollback, lock, tx, recovery, fsutil, selftest, fixtures, snapshot
 test/        node:test suites using mkdtemp fixtures (never real ~/.pi/agent)
 scripts/     check-hardcode.mjs, check-pack.mjs, gate.sh
 docs/        design.md (implementation summary), development.md (contributor workflow)
