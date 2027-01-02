@@ -39,7 +39,6 @@ scripts/
   gate.sh              一次性总门禁（check-hardcode + check-pack + node --test + selftest + 阴性对照 + SKIP 自证）
 docs/
   design.md            实现摘要（MVP-0/MVP-1 范围、F1-F4、已知内部取舍）
-  design/              设计稿与审计归档（README.md 列出原始来源与 sha256）
   development.md       本文
 ```
 

@@ -1,8 +1,6 @@
 # Design summary (MVP-0 + MVP-1 implementation notes)
 
-User-facing usage is in `README.md`; this file records implementation decisions for maintainers
-and is included in the npm package. Historical design drafts live in the repository's
-`docs/design/` directory (not published in the npm package).
+For CLI usage, see the [README](../README.md).
 
 Baseline checked against pi session format `@earendil-works/pi-coding-agent` 1.7.0. CLI runtime
 imports zero pi packages.
