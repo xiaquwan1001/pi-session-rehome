@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeBucketName } from "../lib/paths.mjs";
-import { runCli, REPO_ROOT } from "./helpers.mjs";
+import { runCli } from "./helpers.mjs";
 import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
 
 function ensureDir(p) {
@@ -380,6 +380,7 @@ test("F2 doctor state/auto inventory: boot-done files, waiting/by-session, heart
     writeJsonFile(join(autoDir, "boot-done", "sess-f1-hash.json"), { version: 1, sessionId: "sess-f1", cwd: fx.oldCwd });
     ensureDir(join(autoDir, "boot-consumed", "home-u-old-app-0c013f8b"));
 
+    const before = snapshotTree(autoDir);
     const doctor = runDoctor(fx);
     const inv = doctor.autoState.inventory;
     assert.equal(inv.timers, 1, "timers counts only *.json");
@@ -394,15 +395,7 @@ test("F2 doctor state/auto inventory: boot-done files, waiting/by-session, heart
 
     const plan = runPlan(fx);
     assert.equal(plan.liveness.live.some((l) => l.class === "live-auto"), false, "plan does not treat by-session as live");
-
-    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
-    for (const needle of ["waiting/by-session/<sessionId>.json", "heartbeat/", "timers/*.json.bad", "by-session"]) {
-      assert.ok(readme.includes(needle), `README documents ${needle}`);
-    }
-    const design = readFileSync(join(REPO_ROOT, "docs", "design.md"), "utf8");
-    for (const needle of ["waiting/by-session/<sessionId>.json", "heartbeat/", "timers/*.json.bad", "by-session"]) {
-      assert.ok(design.includes(needle), `docs/design.md documents ${needle}`);
-    }
+    assert.deepEqual(diffSnapshots(before, snapshotTree(autoDir)), [], "doctor and plan leave runtime files intact");
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }
@@ -473,15 +466,9 @@ test("F4: viewer and follower pointers are advisory even alongside writers; lock
     const doctor = runDoctor(fx);
     assert.ok(doctor.integrityPolicy.skipped.includes("owners/lock-steals.log"));
     assert.deepEqual(doctor.integrityPolicy.advisory, ["viewer", "follower"]);
-
-    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
-    for (const needle of ["PI_MAILBOX_DIR", "PI_AUTO_AGENT_STATE", "viewer", "follower", "lock-steals.log", "next"]) {
-      assert.ok(readme.includes(needle), `README documents ${needle}`);
-    }
-    const design = readFileSync(join(REPO_ROOT, "docs", "design.md"), "utf8");
-    for (const needle of ["pi-peer-agent/src/state.mjs", "task_members", "next", "PI_MAILBOX_DIR", "PI_AUTO_AGENT_STATE"]) {
-      assert.ok(design.includes(needle), `docs/design.md documents ${needle}`);
-    }
+    assert.equal(doctor.integrityPolicy.conservativeBlocking, false);
+    assert.deepEqual(doctor.liveness.live.filter(l => l.class === "active-owner-or-claim").map(l => l.role).sort(),
+      active.map(l => l.role).sort(), "doctor and plan identify the same writers");
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }

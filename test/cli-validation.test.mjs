@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildFixture } from "../lib/selftest-fixtures.mjs";
 import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
-import { REPO_ROOT, runCli, quietLivenessArgs } from "./helpers.mjs";
+import { runCli, quietLivenessArgs } from "./helpers.mjs";
 
 test("P2-14 invalid numeric args (--fresh-window abc, --min-free-bytes abc, negative) uniformly exit 2", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-cli-num-"));
@@ -32,7 +32,7 @@ test("P2-14 invalid numeric args (--fresh-window abc, --min-free-bytes abc, nega
   }
 });
 
-test("P2-15 plan --print-checksum-input prints rollback-window line and README reflects implemented apply", () => {
+test("P2-15 plan --print-checksum-input reports the default move mode and prints the rollback warning", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-session-rehome-cli-checksum-"));
   const fixture = buildFixture(root);
   const home = join(root, "fake-home");
@@ -53,11 +53,7 @@ test("P2-15 plan --print-checksum-input prints rollback-window line and README r
     const input = JSON.parse(r.stdout.trim());
     assert.equal(input.schema, "pi-session-rehome.plan/v2");
     assert.ok(r.stderr.includes("rollback-window:"), "rollback-window line printed for --print-checksum-input");
-
-    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
-    assert.ok(!readme.includes("future `apply` phase"), "old future apply phase wording removed");
-    assert.ok(!readme.includes("Default future `apply` behavior"), "old future apply default wording removed");
-    assert.ok(readme.includes("Default `apply` behavior"), "MVP-1 apply behavior documented");
+    assert.equal(input.mode, "move");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { encodeBucketName } from "../lib/paths.mjs";
-import { REPO_ROOT, runCli } from "./helpers.mjs";
+import { runCli } from "./helpers.mjs";
 import { snapshotTree, diffSnapshots } from "../lib/snapshot.mjs";
 
 function setupRename({ oldName = "old-app", newName = "new-app" } = {}) {
@@ -332,7 +332,7 @@ test("swap and chained rename mappings exit 3 mapping-chain-ambiguous with zero 
   }
 });
 
-test("custom sessionDir stays skip/report-only (Phase 3 opt-in) and docs record rename decisions", () => {
+test("custom sessionDir stays report-only while apply moves the default session", () => {
   const fx = setupRename();
   try {
     const customDir = join(fx.root, "custom-sessions");
@@ -356,6 +356,7 @@ test("custom sessionDir stays skip/report-only (Phase 3 opt-in) and docs record 
     const customItem = plan.items.find((it) => it.sourcePath === customPath);
     assert.ok(customItem, "custom session file reported");
     assert.equal(customItem.status, "skip-custom-session-dir");
+    assert.equal(customItem.targetPath, null);
     assert.ok(plan.conflicts.some((c) => c.class === "custom-session-dir" && c.path === customPath));
 
     const applyRun = cli(fx, [
@@ -371,33 +372,10 @@ test("custom sessionDir stays skip/report-only (Phase 3 opt-in) and docs record 
     assert.equal(applyRun.status, 0, applyRun.stderr + applyRun.stdout);
     assert.equal(readFileSync(customPath, "utf8"), customText, "custom session file untouched");
     assert.equal(existsSync(fx.sourcePath), false, "default bucket session moved");
-
-    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
-    for (const needle of [
-      "Rename follow-up decisions (Phase 1)",
-      "target-bucket-has-new-cwd-sessions",
-      "target-bucket-duplicate-session-id",
-      "target-equals-source",
-      "mapping-chain-ambiguous",
-      "tmp-a",
-      "--rewrite-custom-session-dir-headers",
-      "scope: \"source\" | \"target\" | \"both\"",
-    ]) {
-      assert.ok(readme.includes(needle), `README documents ${needle}`);
-    }
-    const design = readFileSync(join(REPO_ROOT, "docs", "design.md"), "utf8");
-    for (const needle of [
-      "Rename follow-up Phase 1",
-      "target-bucket-has-new-cwd-sessions",
-      "target-bucket-duplicate-session-id",
-      "target-equals-source",
-      "mapping-chain-ambiguous",
-      "MVP-b",
-      "Phase 3 opt-in",
-      "targetSessionPaths",
-    ]) {
-      assert.ok(design.includes(needle), `docs/design.md documents ${needle}`);
-    }
+    const target = join(fx.sessionsDir, fx.newBucket, fx.fileName);
+    const header = JSON.parse(readFileSync(target, "utf8").split("\n", 1)[0]);
+    assert.equal(header.cwd, fx.newCwd);
+    assert.equal(header.id, "sess-rename");
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }
