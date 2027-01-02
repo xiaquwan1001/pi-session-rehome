@@ -408,7 +408,31 @@ test("F2 doctor state/auto inventory: boot-done files, waiting/by-session, heart
   }
 });
 
-test("F4 session-integrity real layout: .lock/ and lock-steals.log skipped; real claim names and viewer/follower roles still block; docs describe conservative policy", () => {
+test("F4: plan --fail-on-live and apply proceed with readers alone, not a writing follower", () => {
+  const fx = setupMinimal();
+  try {
+    const dir = join(fx.agentDir, "session-integrity");
+    const base = { pid: fx.alivePid, sessionFile: fx.sessionPath };
+    writeJsonFile(join(dir, "owners", "a.owner.json"), { ...base, mode: "viewer" });
+    const claim = join(dir, "claims", "a-1.json");
+    const apply = () => runCli(["apply", "--yes", "--json", ...fx.baseArgs, ...fx.mapArgs,
+      "--state-dir", join(fx.root, "state")], { env: { HOME: fx.fakeHome } });
+    writeJsonFile(claim, { ...base, mode: "follower-writing" });
+    assert.equal(apply().status, 5);
+    assert.ok(existsSync(fx.sessionPath));
+    writeJsonFile(claim, { ...base, mode: "follower" });
+    const plan = runPlan(fx, {}, ["--fail-on-live"]);
+    assert.equal(plan.liveness.live.length, 0);
+    assert.equal(plan.conflicts.filter(c => c.advisory && c.class === "integrity-reader").length, 2);
+    const moved = apply();
+    assert.equal(moved.status, 0, moved.stderr);
+    assert.equal(JSON.parse(moved.stdout).status, "applied");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("F4: viewer and follower pointers are advisory even alongside writers; lock files are ignored", () => {
   const fx = setupMinimal();
   try {
     const integrity = join(fx.agentDir, "session-integrity");
@@ -433,12 +457,12 @@ test("F4 session-integrity real layout: .lock/ and lock-steals.log skipped; real
     writeJsonFile(join(claims, `${followerKey}-${fx.alivePid}-inst.json`), { ...base, mode: "follower" });
     writeJsonFile(join(claims, `${viewerClaimKey}-${fx.alivePid}.json`), { ...base, mode: "viewer" });
 
+    writeJsonFile(join(claims, `${claimKey}-${fx.alivePid}-writing.json`), { ...base, mode: "follower-writing" });
     const plan = runPlan(fx);
     const active = plan.liveness.live.filter((l) => l.class === "active-owner-or-claim");
-    const roles = new Set(active.map((l) => l.role));
-    for (const role of ["owner", "viewer", "session", "follower"]) {
-      assert.ok(roles.has(role), `role ${role} still conservatively blocks`);
-    }
+    assert.deepEqual(active.map(l => l.role).sort(), ["follower-writing", "owner", "session"]);
+    const readers = plan.liveness.advisories.filter(a => a.class === "integrity-reader");
+    assert.deepEqual(readers.map(a => a.role).sort(), ["follower", "viewer", "viewer"]);
     assert.equal(
       active.some((l) => String(l.detail).includes("lock-steals.log") || String(l.detail).includes(".lock")),
       false,
@@ -447,11 +471,8 @@ test("F4 session-integrity real layout: .lock/ and lock-steals.log skipped; real
     assert.equal(active.some((l) => String(l.detail).includes(String(fx.deadPid))), false, "dead owner ignored");
 
     const doctor = runDoctor(fx);
-    assert.equal(doctor.integrityPolicy.conservativeBlocking, true);
     assert.ok(doctor.integrityPolicy.skipped.includes("owners/lock-steals.log"));
-    assert.ok(doctor.integrityPolicy.blocks.join(" ").includes("viewer"));
-    assert.ok(doctor.integrityPolicy.blocks.join(" ").includes("follower"));
-    assert.match(doctor.integrityPolicy.note, /viewer|follower/);
+    assert.deepEqual(doctor.integrityPolicy.advisory, ["viewer", "follower"]);
 
     const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
     for (const needle of ["PI_MAILBOX_DIR", "PI_AUTO_AGENT_STATE", "viewer", "follower", "lock-steals.log", "next"]) {

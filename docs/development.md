@@ -1,7 +1,6 @@
 # 开发流程（pi-session-rehome）
 
-面向贡献者的简明操作手册：环境、目录职责、命令、测试约定、门禁、提交流程与复核分工。
-设计与语义细节见 `docs/design.md` 与 `docs/design/` 归档，不在本文重复。
+环境、目录职责、命令与测试约定。当前行为见[设计摘要](design.md)。
 
 ## 1. 环境要求
 
@@ -130,7 +129,6 @@ rm -rf "$tmp"
 - **fixture 不可变快照**：只读命令（`scan`/`plan`/`scan --doctor`/`selftest`/`apply` 默认 dry-run）
   在调用前后用 `snapshotTree` + `diffSnapshots`（`lib/snapshot.mjs`）断言零变更；`selftest` 末尾
   的 `fixture-immutability-snapshot` 检查整个夹具树 sha256+mtime 不变。
-- 新增/修复缺陷时补**回归用例**，并尽量回放旧实现确认新用例曾为红（提交 Evidence 里写明）。
 - 时间元数据断言必须显式用 `utimesSync` 把夹具设成固定的远古时间再跑，不能依赖 `now`；
   断言口径用 `Math.round(statSync(p).mtimeMs)`。`test/negative-control.test.mjs` 有
   “未保留 mtime 的 copyFileSync 必被比较器拒绝”的阴性对照。
@@ -157,49 +155,12 @@ node scripts/check-pack.mjs                           # 真实 tarball 白名单
 # 期望输出：check-hardcode: clean (...)
 ```
 
-## 6. 改动流程
+## 6. 提交前验证
 
-1. **先查设计**：涉及语义/安全边界/路径规则/退出码的改动，先读 `docs/design.md`；跨模块或
-   有争议的设计问题先看 `docs/design/` 归档（`v3.md`、`review.md`、`audit-cross-review.md`），
-   必要时在复核轮更新设计摘要，不要凭感觉改契约。
-2. **小步提交**：一个提交只做一件连贯的事。提交信息用 `type(scope): 摘要`，
-   如 `fix(apply): ...`、`feat(audit): ...`、`docs(design): ...`；scope 通常对应模块名。
-3. **门禁全绿再提交**：
+行为变更同步更新[设计摘要](design.md)和对应回归用例。运行 `bash scripts/gate.sh`，
+按实际输出记录测试结果。按改动范围提交，保留工作区中的其他变更。
 
-   ```bash
-   bash scripts/gate.sh        # 必须输出 GREEN
-   node scripts/check-hardcode.mjs
-   ```
-
-   任何 `FAIL`/`SKIP`/非零退出/skipped/todo/cancelled 都算红，不允许“先红后修”提交。
-4. **提交 body 记录事实**（若适用，按团队约定写 trailer，参考近期 `git log` 格式）：
-
-   ```
-   Progress: 改了什么、为什么（按修复项编号列出）
-   Evidence: 新增/更新了哪些测试与文档，旧实现回放为何为红，check-hardcode 输出
-   Verify: 实际执行过的验证命令与结果（如 gate GREEN，node --test N pass / 0 fail / 0 skipped）
-   Status: done（或 ready-for-review）
-   Task: 一句话任务标题
-   ```
-
-   只写实际跑过的命令与真实结果，不写未验证的断言。
-5. **不留脏工作区**：提交前确认 `git status --short` 干净；仅提交与本任务相关的文件，
-   不要顺手改无关文档/代码。
-
-## 7. 子代理分工与 reviewer 复核约定
-
-- **主代理**负责编排、决策、最终验收与后续任务派发；子代理负责单点执行，不在任务外扩展范围。
-- **分工按职责拆**：
-  - 实现类子代理：只改任务指定的文件集合，改完跑对应测试与 `check-hardcode`；
-  - 探查/审计类子代理：只读，产出带路径与行号的结论；
-  - 复核（reviewer）子代理：只读审查，按 `P0/P1/P2` 分级列出缺陷，附复现方式与期望行为，
-    不直接改代码。
-- **复核轮必须闭环**：每条 P0/P1/P2 都要有对应改动或明确的“不修 + 理由”；修复后补回归用例，
-  并在提交 Evidence 中写明旧实现回放为红。复核结论与独立审计材料归档进 `docs/design/`。
-- **交付物格式**：子代理返回应包含改动文件列表、可执行的验证命令与实际结果、剩余风险；
-  不在文档中记录具体模型名或本机账户信息（遵守第 5 节零硬编码门禁）。
-
-## 8. 事故记录
+## 7. 事故记录
 
 ### 2026-12-24 本地仓库被发布后清理命令删除
 

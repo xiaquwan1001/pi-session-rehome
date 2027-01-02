@@ -201,13 +201,9 @@ imported and no plugin was changed.
   `pi-peer-agent/src/state.mjs` (old `pi-taskboard/pump.mjs` reference is obsolete/historical);
   taskboard uses `tasks` as primary, while `task_members` remains a historical schema legacy with
   no callers. `state/auto` inventory is complete as above. Rehome only reports these surfaces.
-- **F4 session-integrity real layout:** `owners/<key>.owner.json`, `owners/<key>.lock/`,
-  `owners/lock-steals.log`, claims `<key>-<pid>[-instance].json`. Preflight skips `.lock/`
-  directories and `lock-steals.log`, supports real claim names, and intentionally keeps
-  conservative blocking for live matches: owner `mode: owner|viewer` and claim roles
-  `session|follower-writing|follower|viewer` all block. `viewer`/`follower` are non-writers in the
-  plugin but are not relaxed here (false negative cost > false positive cost); README and doctor
-  state this policy.
+- **F4 session-integrity:** skip `owners/<key>.lock/` and `owners/lock-steals.log`. A live
+  `viewer` pointer or `follower` claim is an `integrity-reader` advisory, not writer evidence.
+  Matching `owner`, `session`, `follower-writing` and unrecognized modes still block.
 
 ## Rename follow-up Phase 1 (2026-12-25)
 
@@ -220,7 +216,9 @@ command, default plan/apply output and `planChecksum` unchanged):
   session paths (`targetSessionPaths`). Live entries carry `scope` (`source`/`target`/`both`, or
   `session-id`/`process`) and `matchedRoot`, and `detail` tags source/target roots; `liveness.roots.mapped`
   exposes both root arrays. `plan` still exits 5 only with `--fail-on-live`; `apply` still re-runs
-  preflight and exits 5 before any write when a target-cwd/target-session signal is live.
+  preflight and exits 5 on a blocking match. Process cwd matches require Pi; a matching
+  `--session` ID or path also counts outside the mapped roots. `--resume` alone does not
+  identify a session. Boot entries with a missing cwd are advisory.
 - **Target-bucket merge advisory.** When the target bucket already contains sessions whose header
   `cwd` equals the mapped new cwd, `plan` adds a non-blocking advisory conflict
   `target-bucket-has-new-cwd-sessions` (`advisory: true`, `count`, `examples[]`, deduped per bucket)

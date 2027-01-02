@@ -295,62 +295,33 @@ test("P2-9 apply outputs non-blocking liveness warnings (pi-web-sessiond, pan-sy
   }
 });
 
-test("P2-10 D9 --resume pi process outside source subtree is detected; unrelated --resume ignored", () => {
+test("process scan: --resume alone is not a global lock; a mapped session still blocks from another cwd", () => {
   const { root, fx } = setup(minimal);
   try {
     const fakeProc = join(root, "fake-proc");
-    const pid = 515151;
-    const outsideCwd = join(root, "outside-cwd");
-    mkdirSync(join(fakeProc, String(pid)), { recursive: true });
-    mkdirSync(outsideCwd, { recursive: true });
-    symlinkSync(outsideCwd, join(fakeProc, String(pid), "cwd"));
-    writeFileSync(join(fakeProc, String(pid), "cmdline"), ["pi", "--resume"].join("\0") + "\0");
-
-    const planHit = cli(fx, [
-      "plan",
-      "--json",
-      ...migrateArgs(fx),
-      "--proc-dir",
-      fakeProc,
-      "--fresh-window",
-      "0",
-      ...mapArgs(fx),
-    ]);
-    assert.equal(planHit.status, 0, planHit.stderr);
-    const hitLive = JSON.parse(planHit.stdout).liveness.live;
-    assert.ok(hitLive.some((l) => l.class === "proc-cwd-cmdline" && /--resume/.test(l.detail)), "pi --resume hit");
-
+    const dir = join(fakeProc, "515151");
+    mkdirSync(dir, { recursive: true });
+    symlinkSync(root, join(dir, "cwd"));
+    const setArgs = (...argv) => writeFileSync(join(dir, "cmdline"), argv.join("\0") + "\0");
+    const args = [...migrateArgs(fx), "--proc-dir", fakeProc, ...mapArgs(fx), "--json"];
+    const apply = () => cli(fx, ["apply", "--yes", "--ignore-fresh", ...args]);
     const before = snapshotTree(fx.sessionsDir);
-    const applyBlocked = cli(fx, [
-      "apply",
-      "--yes",
-      "--ignore-fresh",
-      ...migrateArgs(fx),
-      "--proc-dir",
-      fakeProc,
-      ...mapArgs(fx),
-      "--json",
-    ]);
-    assert.equal(applyBlocked.status, 5, applyBlocked.stderr + applyBlocked.stdout);
-    assert.match(applyBlocked.stderr, /pid=515151/);
-    assert.deepEqual(diffSnapshots(before, snapshotTree(fx.sessionsDir)), [], "zero writes");
-    assert.equal(existsSync(join(fx.stateDir, "tx")), false, "no tx");
-
-    // unrelated process with --resume must not trigger the proc signal
-    writeFileSync(join(fakeProc, String(pid), "cmdline"), ["python", "tool.py", "--resume"].join("\0") + "\0");
-    const planUnrelated = cli(fx, [
-      "plan",
-      "--json",
-      ...migrateArgs(fx),
-      "--proc-dir",
-      fakeProc,
-      "--fresh-window",
-      "0",
-      ...mapArgs(fx),
-    ]);
-    assert.equal(planUnrelated.status, 0, planUnrelated.stderr);
-    const unrelatedLive = JSON.parse(planUnrelated.stdout).liveness.live;
-    assert.equal(unrelatedLive.some((l) => l.class === "proc-cwd-cmdline"), false, "unrelated --resume not a hit");
+    for (const session of [["--session=sess-parent"], ["--session", fx.parentPath]]) {
+      setArgs("pi", "--resume", ...session);
+      const blocked = apply();
+      assert.equal(blocked.status, 5, blocked.stderr);
+      assert.match(blocked.stderr, /pid=515151/);
+      assert.deepEqual(diffSnapshots(before, snapshotTree(fx.sessionsDir)), []);
+    }
+    setArgs("pi", "--resume");
+    const shell = join(fakeProc, "515152");
+    mkdirSync(shell);
+    symlinkSync(fx.oldCwd, join(shell, "cwd"));
+    writeFileSync(join(shell, "cmdline"), "bash\0");
+    const plan = cli(fx, ["plan", "--fail-on-live", "--fresh-window", "0", ...args]);
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.deepEqual(JSON.parse(plan.stdout).liveness.live, []);
+    assert.equal(apply().status, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

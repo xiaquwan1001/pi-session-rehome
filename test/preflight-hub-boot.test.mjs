@@ -214,7 +214,10 @@ test("hub-boot at+every config error is advisory only and never blocks", () => {
 test("hub-boot missing cwd is hub-boot-missing-dir advisory even when enabled", () => {
   const { root, fx, hubDir, fakeHome, base } = setup();
   try {
-    // fx.oldCwd is under the temp root (observable parent) and never created.
+    const absent = join(root, "missing-parent", "app");
+    writeBootSessions(hubDir, [{ cwd: absent }]);
+    assert.equal(parseHubBootRefs({ hubDir })[0].class, "hub-boot-missing-dir");
+
     writeBootSessions(hubDir, [{ cwd: fx.oldCwd, enabled: true, every: "*/30 * * * *" }]);
     const refs = parseHubBootRefs({ hubDir, nowMs: NOW_MS });
     assert.ok(refs.some((ref) => ref.class === "hub-boot-missing-dir"), "missing dir ref");

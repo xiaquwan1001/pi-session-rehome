@@ -405,7 +405,7 @@ ordering contract.
 - `scan --doctor` prints the resolved `mailbox` root and source (`PI_MAILBOX_DIR` =
   `env:PI_MAILBOX_DIR`, otherwise `~/.pi/agent/mailbox` = `default`), the `autoState` root
   (`PI_AUTO_AGENT_STATE` > `<agent-dir>/state/auto`, literal without `~` expansion), read-only
-  state/auto inventory, and the session-integrity conservative blocking policy.
+  state/auto inventory, and the session-integrity writer and reader roles.
 - Liveness has declared blind spots: `--no-extensions` sessions (no presence/owner/claim
   pointers), non-local/NFS clients, new pi processes started between plan and apply, and missing
   `/proc` on macOS/other platforms (reported as `process-scan-unavailable`).
@@ -419,13 +419,11 @@ below are present on the machine, `plan`/`apply` inspect their runtime pointers 
 migrating a session that is still live; when they are absent they are simply skipped and reported
 in `coverage`/`blindSpots`. This tool does not import any plugin code or rewrite any of these
 files. Liveness matching covers both mapping roots (from/source and to/target) plus source and
-planned-target session paths; every live entry records `scope` (`source`/`target`/`both`, or
-`session-id`/`process`) and `matchedRoot` for source/target cwd matches.
+planned-target session paths. Root matches include `scope` and `matchedRoot`.
 
-- **Process scan:** `/proc/<pid>/{cwd,cmdline}` (0-signal liveness check) on Linux; override with
-  `--proc-dir` (default `/proc`; a missing dir is declared as a blind spot). A process whose cwd
-  is under the target mapping root (already running in the new cwd) is reported as a blocking
-  live signal with `scope: "target"` just like a source-root hit.
+- **Process scan:** on Linux, `/proc/<pid>/{cwd,cmdline}` identifies Pi processes under either
+  mapped root and processes with a matching `--session` ID or path. A shell in the project or
+  `pi --resume` elsewhere is not a match by itself. Use `--proc-dir` to override `/proc`.
 - **Freshness:** session files modified within `--fresh-window <sec>` (default 120) are reported
   and block real `apply` unless `--ignore-fresh`.
 - **Mailbox presence (F1):** root is `PI_MAILBOX_DIR` (non-empty) over
@@ -454,20 +452,17 @@ planned-target session paths; every live entry records `scope` (`source`/`target
   by rehome, so after a cwd move they become orphans. They are reported as a non-blocking
   advisory (`auto-next-marker-orphan`) in `plan` and `doctor`, never a blocking signal.
 - **session-integrity pointers (F4):** `owners/<key>.owner.json`, `owners/<key>.lock/`
-  (critical-section directory), `owners/lock-steals.log`, and claims named
-  `<key>-<pid>[-instance].json`. Preflight skips `owners/<key>.lock/` directories and
-  `owners/lock-steals.log` (they are not pointers), supports the real claim filename shape, and
-  keeps **deliberate conservative blocking** for live matches: owner pointer `mode: owner|viewer`
-  and claim roles `session|follower-writing|follower|viewer` all block. `viewer`/`follower` are
-  non-writers in the plugin, but rehome does not relax them because the cost of a false negative
-  (migrating a session another live process may still touch) is higher than a false positive;
-  `doctor` and `plan` state this policy explicitly.
+  (critical-section directory), `owners/lock-steals.log` and claims named
+  `<key>-<pid>[-instance].json`. Preflight skips lock directories and the log. A live `owner`,
+  `session` or `follower-writing` blocks migration. A `viewer` pointer or `follower` claim appears
+  in `liveness.advisories` as `integrity-reader`. Other evidence, such as a matching Pi process,
+  is evaluated independently.
 - **Other optional services:** pi-hub boot configs (`--hub-dir`, default `~/.config/pi-hub`),
   pi-web sessiond owner (`--pi-web-dir`, default `~/.pi-web`), and pan-sync lock
   (`--pan-sync-dir`, default `~/.local/state/pan-sync`) are scanned read-only and only reported as
   advisory/liveness signals; they are never rewritten (`--ignore-hub-boot` is Phase 2). pi-hub
   boot entries referencing either the source or target mapped cwd are reported with their
-  `scope` (`source`/`target`/`both`).
+  `scope` (`source`/`target`/`both`). Missing directories are advisory.
 - **Other data-plane references (F3):** `state/session-spawn/spawns/<id>.json` (written/consumed
   by `pi-peer-agent/src/state.mjs`) and `state/taskboard` (`tasks` is the live source;
   `task_members` remains a historical legacy with no active callers) are only reported, never
@@ -547,5 +542,4 @@ pi-session-rehome selftest
 Gate treats any non-zero exit, `FAIL`, `SKIP`, skipped/cancelled/todo tests as red. The negative
 control step runs `selftest --inject-bad`, which must fail; if it ever passes, the gate is red.
 The SKIP self-proof step runs `selftest --inject-skip`, which must emit a real `SKIP` line and
-exit non-zero (SKIP never counts as green). Contributor workflow, fixture conventions and review
-handoff are documented in `docs/development.md`.
+exit non-zero (SKIP never counts as green). See [contributor workflow and fixtures](docs/development.md).

@@ -24,7 +24,7 @@ function setup() {
   const fixture = buildFixture(root);
   const mappings = parseCliMappings([
     { from: fixture.oldApp, to: fixture.newApp, mode: "exact" },
-    { from: fixture.fullApp, to: "/home/u/new-full", mode: "exact" },
+    { from: fixture.fullApp, to: fixture.home, mode: "exact" },
   ]);
   return { root, fixture, mappings };
 }
