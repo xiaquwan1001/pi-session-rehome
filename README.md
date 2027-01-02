@@ -1,24 +1,29 @@
 # pi-session-rehome
 
-Offline CLI for moving **pi coding-agent session files** after a project directory is renamed or
-moved. Given an `old cwd -> new cwd` mapping it rewrites only the session header metadata fields
-(`cwd` / `parentSession`), relocates the session bucket and its paired companion directory, and
-offers `verify` / `rollback` for the transaction.
+Offline CLI for **batch migration of Pi sessions** after a project directory is renamed or moved.
+For a single conversation, start with the [Pi 1.12.0 CLI](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/cli.md#sessions):
 
-It is a standalone command-line tool, **not** a pi plugin: it never starts pi, never loads
-extensions, never touches the network, and never writes `~/.pi/agent` except the migration targets
-during an explicit `apply --yes` run.
+- **Resume the original:** `pi --continue` opens the latest session for the current directory.
+  Use `pi --resume` (Tab for all directories) or `pi --session <path>` to open a specific session
+  in its recorded working directory. If that directory is gone, choose **Continue** to use the
+  current directory just this once.
+- **Fork into another directory:** run `pi --fork <path|id>` from the destination. Pi creates a
+  new session ID and keeps the original as `parentSession`. `pi --session <id>` offers to fork
+  if the ID matches only in another project.
+- **Move one session and keep its ID:** the community extension
+  [@clementprevot/pi-session-relocate 0.2.2](https://github.com/clementprevot/pi-session-relocate/blob/3fd078867c3192882438943522e81b12c10d6b13/README.md#bring-a-session-here-with-migrate)
+  documents `/migrate` → **Move here** in the destination, or `/move <path>` in the session.
 
-Current release: **MVP-1**. `scan` and `plan` are read-only; `apply` executes a transactional
-migration (default dry-run; real writes require `--yes` or `--plan <file> --yes`), and `verify` /
-`rollback` complete the loop. The hidden dev/CI `selftest` works only in temp dirs.
+**For a batch move that preserves IDs**, `pi-session-rehome` maps old working directories to new
+ones and moves matching sessions and paired companion directories in a journaled transaction.
+It never starts Pi, loads extensions or uses the network.
 
-> **rollback-window:** 目标文件被 pi 打开后只能 append 或拒绝；MVP-1 仅保留 tx journal/header 备份，--keep-source 与 --backup copy 尚未实现（CLI 会拒绝）
->
-> Default `apply` behavior is `--mode move --backup header`; clean rollback is only possible while
-> the target file has not been opened by pi. `--keep-source` and `--backup copy` are **not**
-> implemented in MVP-1; take your own snapshot of the sessions tree and state dir if you need a
-> long-term backup. See "Rollback window warning" below before running a real migration.
+In **MVP-1**, `scan` and `plan` are read-only. `apply` defaults to a dry run; writes require
+`--yes`. Use `verify` to check the transaction and `rollback` to undo it.
+
+> Default `apply` behavior is `--mode move --backup header`. Stop writers before migrating and
+> run `verify --tx <txid>` before reopening sessions. For a full backup, snapshot the sessions
+> tree and state dir before `apply --yes`. See the [rollback window](#rollback-window-warning-r13).
 
 ## Why this tool exists (storage background)
 
@@ -44,11 +49,10 @@ pi stores sessions under its **agent dir**, by default `~/.pi/agent` (override w
   contain nested `session.jsonl` files, transcripts, and other artifacts. A bucket can also hold
   a bucket-level `subagent-artifacts` directory.
 
-When a project path changes, pi looks for sessions in the bucket for the **new** cwd, so old
-sessions disappear from the project's `/resume` list and old `parentSession` paths point at files
-that no longer exist. `pi-session-rehome` repairs this offline: it moves matching files into the
-bucket for the mapped new cwd and rewrites only the header `cwd`/`parentSession` values; every
-other byte in the session file is preserved verbatim. Session IDs do not change.
+Renaming a project leaves its sessions in the old bucket, outside the new directory's default
+`/resume` view. The rename alone does not break `parentSession` links: they point to session
+files, not the project. Moving those files can break links, so review `plan` for children that
+will stay behind (`parentRefs.childrenLosingParent`).
 
 ## Install
 
@@ -471,27 +475,23 @@ planned-target session paths; every live entry records `scope` (`source`/`target
 
 ## Honest deviation from upstream semantics
 
-Upstream pi documents: *"Each session records the working directory it was created in and never
-changes it"*, and its official resolution when a cwd disappears is Fork or Cancel, not editing
-the old file. This tool **deliberately deviates** from that rule: it rewrites the session header
-`cwd`/`parentSession` and moves bucket files. Reason: the official UI path is not practical for
-batch migration of many sessions after a directory rename. The deviation is bounded: only header
-metadata fields change, all non-header bytes are preserved verbatim, and the design includes
-header-level rollback. This tool is not an officially endorsed pi feature. It is also orthogonal
-to project-level `sessionDir`: files in a custom session dir are skipped and only reported in
-MVP-0.
+[Pi 1.12.0](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/sessions.md#continue-or-switch-sessions)
+keeps the recorded `cwd` fixed. If that directory is missing, interactive Pi offers **Continue**
+(temporary), **Fork** (new session), or **Cancel**. Non-interactive modes fail to resume the
+original. `--session-dir` changes storage and lookup, not the recorded `cwd`.
+
+Unlike resume or fork, `pi-session-rehome` changes the originals. It rewrites only the header
+`cwd` and mapped `parentSession` paths, preserving every other byte. Custom session directories
+are reported, not migrated.
 
 ## Rollback window warning (R13)
 
 > `rollback-window: 目标文件被 pi 打开后只能 append 或拒绝；MVP-1 仅保留 tx journal/header 备份，--keep-source 与 --backup copy 尚未实现（CLI 会拒绝）`
 
-Default `apply` behavior is `--mode move` + `--backup header`. Rollback is only clean while
-the target file has not been opened by pi. Opening a session in pi may append a trailing newline,
-append a `thinking_level_change`, or rewrite the file (header `version < 3`), after which rollback
-can only be append-only (`--rollback-policy append`) or refuse. `--keep-source` and `--backup copy`
-are Phase 2 and **not available in MVP-1**: the CLI rejects `--backup copy` and reports
-`--keep-source` as an unknown option. If you need a long-term backup, snapshot the sessions tree and
-state dir yourself before `apply --yes`. `plan` prints this line on every run.
+By default, `rollback --tx <txid>` requires unchanged target bytes. Opening a session in Pi
+can append entries or rewrite an older file. For append-only changes,
+`--rollback-policy append` preserves the added bytes. Rewrites or truncation block rollback.
+`--keep-source` and `--backup copy` are unavailable in MVP-1. `plan` prints the warning above.
 
 ## Post-commit source drift
 
